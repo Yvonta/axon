@@ -3,11 +3,13 @@
 WSSESSIONMANAGER *WSSESSIONMANAGER_CREATE()
 {
   WSSESSIONMANAGER *v = malloc(sizeof(WSSESSIONMANAGER));
-  for(int i = 0; i < WSSESSIONMANAGER_MAXSESSIONS; i++)
+  if(!v)
   {
-  	v->sessions[i] = NULL;
+    return NULL;
   }
+  memset(v, 0, sizeof(WSSESSIONMANAGER));
 
+  return v;
 }
 
 WSSESSION *WSSESSIONMANAGER_NEW(WSSESSIONMANAGER *v, struct lws *wsi)
@@ -19,12 +21,12 @@ WSSESSION *WSSESSIONMANAGER_NEW(WSSESSIONMANAGER *v, struct lws *wsi)
     
   for(int i = 0; i < WSSESSIONMANAGER_MAXSESSIONS; i++)
   {
-    if(v && v->sessions[i] == NULL)
+    if(v->sessions[i] == NULL)
     {
 	WSSESSION *session = WSSESSION_CREATE(wsi);
-	if(!v || !session)
+	if(!session)
 	{
-		return NULL;
+	  return NULL;
 	}
 	v->sessions[i] = session;
 	return session;
@@ -42,9 +44,9 @@ WSSESSION *WSSESSIONMANAGER_GET(WSSESSIONMANAGER *v, struct lws *wsi)
   
   for(int i = 0; i < WSSESSIONMANAGER_MAXSESSIONS; i++)
   {
-    if(v && v->sessions[i] != NULL)
+    if(v->sessions[i] != NULL)
     {
-      if(v && v->sessions[i]->wsi == wsi)
+      if(v->sessions[i]->wsi == wsi)
       {
 	  return v->sessions[i];     	
       }
@@ -63,13 +65,12 @@ void WSSESSIONMANAGER_END(WSSESSIONMANAGER *v, struct lws *wsi)
   
   for(int i = 0; i < WSSESSIONMANAGER_MAXSESSIONS; i++)
   {
-    if(v && v->sessions[i] != NULL)
+    if(v->sessions[i] != NULL)
     {
-      if(v && v->sessions[i]->wsi == wsi)
+      if(v->sessions[i]->wsi == wsi)
       {
 	  WSSESSION_DESTROY(v->sessions[i]);
-	  v->sessions[i] = NULL;
-	  
+	  v->sessions[i] = NULL; 
 	  return;       	
       }
     }
@@ -86,9 +87,9 @@ void WSSESSIONMANAGER_DESTROY(WSSESSIONMANAGER *v)
     
     for(int i = 0; i < WSSESSIONMANAGER_MAXSESSIONS; i++)
     {
-      if(v && v->sessions[i] != NULL)
+      if(v->sessions[i] != NULL)
       {
-         free(v->sessions[i]);
+	 WSSESSION_DESTROY(v->sessions[i]);
          v->sessions[i] = NULL;   
       }
     }

@@ -30,15 +30,15 @@ void WSSESSION_DESTROY(WSSESSION *v)
 {
   if(v)
   {
-    if(v->storage)
-    {
-      free(v->storage);
-      v->storage = NULL;
-    }
     if(v->rb)
     {
       PACKAGERING_DESTROY(v->rb);
       v->rb = NULL;
+    }
+    if(v->storage)
+    {
+      free(v->storage);
+      v->storage = NULL;
     }
     free(v);
   }

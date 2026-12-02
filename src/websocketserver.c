@@ -14,7 +14,102 @@ static int WEBSOCKETSERVER_CALLBACK(struct lws *wsi, enum lws_callback_reasons r
           E("New client connected!");
           WSSESSIONMANAGER_NEW(v->sm, wsi);	
         } break;
-        
+        case LWS_CALLBACK_RECEIVE:
+        {
+            WSSESSION *session = WSSESSIONMANAGER_GET(v->sm, wsi);
+            if (!session)
+            {
+                break;
+            }
+
+            const unsigned char *src = (const unsigned char *)in;
+            size_t remaining = len;
+
+            while (remaining > 0)
+            {
+                size_t space = sizeof(BUSPACKAGE) - (size_t)session->receivedbytes;
+                if (space == 0)
+                {
+                    session->receivedbytes = 0;
+                    space = sizeof(BUSPACKAGE);
+                }
+
+                size_t take = (remaining < space) ? remaining : space;
+                memcpy(((unsigned char *)&session->bp) + session->receivedbytes, src, take);
+                session->receivedbytes += (int)take;
+                src += take;
+                remaining -= take;
+
+                if (session->receivedbytes == (int)sizeof(BUSPACKAGE))
+                {
+                    if (!BUSPACKAGE_TEST(&session->bp))
+                    {
+                        unsigned char *buf = (unsigned char *)&session->bp;
+                        int found_offset = -1;
+
+                        for (size_t off = 1; off + sizeof(uint32_t) <= sizeof(BUSPACKAGE); off++)
+                        {
+                            uint32_t candidate;
+                            memcpy(&candidate, buf + off, sizeof(uint32_t));
+                            if (candidate == 0xDEADBEEF)
+                            {
+                                found_offset = (int)off;
+                                break;
+                            }
+                        }
+
+                        if (found_offset > 0)
+                        {
+                            size_t keep = sizeof(BUSPACKAGE) - (size_t)found_offset;
+                            memmove(buf, buf + found_offset, keep);
+                            session->receivedbytes = (int)keep;
+                        }
+                        else
+                        {
+                            session->receivedbytes = 0;
+                        }
+                        continue;
+                    }
+
+                    if (v && v->funptr)
+                    {
+                        v->funptr(session, wsi, &session->bp);
+                    }
+                    session->receivedbytes = 0;
+                }
+            }
+        } break;/*        
+case LWS_CALLBACK_RECEIVE:
+{
+    WSSESSION *session = WSSESSIONMANAGER_GET(v->sm, wsi);
+    if (!session)
+    {
+        break;
+    }
+
+    const unsigned char *inp = (const unsigned char *)in;
+    size_t remaining = len;
+
+    while (remaining > 0)
+    {
+        size_t space = sizeof(BUSPACKAGE) - (size_t)session->receivedbytes;
+        size_t take = (remaining < space) ? remaining : space;
+
+        memcpy(((unsigned char *)&session->bp) + session->receivedbytes, inp, take);
+        session->receivedbytes += (int)take;
+        inp += take;
+        remaining -= take;
+
+        if (session->receivedbytes >= (int)sizeof(BUSPACKAGE))
+        {
+            if (v && v->funptr)
+            {
+                v->funptr(session, wsi, &session->bp);
+            }
+            session->receivedbytes -= (int)sizeof(BUSPACKAGE);
+        }
+    }
+} break;*//*
         case LWS_CALLBACK_RECEIVE:
         { 
           WSSESSION *session = WSSESSIONMANAGER_GET(v->sm, wsi);
@@ -26,9 +121,24 @@ static int WEBSOCKETSERVER_CALLBACK(struct lws *wsi, enum lws_callback_reasons r
           // Check for buffer overflow against fixed size package
           if(session->receivedbytes + len > sizeof(BUSPACKAGE)) 
           {
-            E("Error: Package size overflow! Resetting buffer.");
-            session->receivedbytes = 0;
-            return -1;
+            //E("Error: Package size overflow! Resetting buffer. %i %i %i", session->receivedbytes, len, sizeof(BUSPACKAGE));
+            
+            size_t nlen = sizeof(BUSPACKAGE) - session->receivedbytes;
+            if(nlen > 0)
+            {
+               return 0;
+            }
+            memcpy(((char*)&session->bp) + session->receivedbytes, in, nlen);
+            
+            if (v && v->funptr) 
+            {
+              // Pass the pointer correctly to the handler function
+              v->funptr(session, wsi, &session->bp);
+            }
+
+            session->receivedbytes = (session->receivedbytes + len) - sizeof(BUSPACKAGE); 
+            memcpy(((char*)&session->bp), in+nlen, session->receivedbytes);
+            return 0;
           }
 
           // Copy incoming bytes directly into the session's package buffer pointer
@@ -45,7 +155,7 @@ static int WEBSOCKETSERVER_CALLBACK(struct lws *wsi, enum lws_callback_reasons r
             session->receivedbytes = 0; 
           }
         } break;
-
+*/
         case LWS_CALLBACK_CLOSED:
         { 
           E("Client disconnected.");
@@ -96,7 +206,7 @@ static struct lws_protocols protocols[] = {
         "persona-protocol",       // Naam van het WebSocket sub-protocol
         WEBSOCKETSERVER_CALLBACK,    // De callback-functie hiervoor
         sizeof(BUSPACKAGE),       // Grootte van optionele per-session data
-        8192,                       // Maximale pakketgrootte / ontvangstbuffer
+        sizeof(BUSPACKAGE),                       // Maximale pakketgrootte / ontvangstbuffer
         0, NULL, 0
     },
     { NULL, NULL, 0, 0, 0, NULL, 0 } /* Einde van de lijst (terminator) */
