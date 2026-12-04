@@ -1,28 +1,5 @@
 #include "ollama.h"
 
-#include <stdlib.h>
-#include <stdio.h>
-#include <string.h>
-#include <curl/curl.h>
-
-#define OLLAMADEFAULTURL   "http://localhost:11434"
-#define OLLAMADEFAULTMODEL "gemma3"
-
-/* Internal dynamic string buffer for building JSON payloads and responses */
-typedef struct OLLAMASTRBUF {
-    char *data;
-    size_t len;
-    size_t cap;
-} OLLAMASTRBUF;
-
-/* Internal context passed to libcurl's write callback */
-typedef struct OLLAMASTREAMCTX {
-    OLLAMASTRBUF linebuf;
-    OLLAMASTRBUF fullresponse;
-    OLLAMA_STREAMCALLBACK callback;
-    void *userdata;
-    int parseerror;
-} OLLAMASTREAMCTX;
 
 /* --- Internal Helper Functions --- */
 
@@ -43,29 +20,52 @@ static int OLLAMA_STRBUFINIT(OLLAMASTRBUF *sb, size_t initialcap)
     sb->data = (char *)malloc(sb->cap);
     if (sb->data == NULL) {
         sb->len = 0;
+        sb->pos = 0;
         sb->cap = 0;
         return -1;
     }
     sb->data[0] = '\0';
     sb->len = 0;
+    sb->pos = 0;
     return 0;
 }
 
 static void OLLAMA_STRBUFFREE(OLLAMASTRBUF *sb)
 {
+    if (sb == NULL) return;
     if (sb->data != NULL) {
         free(sb->data);
         sb->data = NULL;
     }
     sb->len = 0;
+    sb->pos = 0;
     sb->cap = 0;
+}
+
+static void OLLAMA_STRBUFCOMPACT(OLLAMASTRBUF *sb)
+{
+    if (sb == NULL || sb->data == NULL || sb->pos == 0) return;
+
+    size_t unread = (sb->len >= sb->pos) ? (sb->len - sb->pos) : 0;
+    if (unread > 0) {
+        memmove(sb->data, sb->data + sb->pos, unread);
+    }
+    sb->len = unread;
+    sb->pos = 0;
+    sb->data[sb->len] = '\0';
 }
 
 static int OLLAMA_STRBUFAPPEND(OLLAMASTRBUF *sb, const char *str, size_t n)
 {
+    if (sb == NULL || sb->data == NULL) return -1;
     if (n == 0) return 0;
+
+    if (sb->pos > 0 && sb->len + n + 1 > sb->cap && sb->pos >= sb->cap / 2) {
+        OLLAMA_STRBUFCOMPACT(sb);
+    }
+
     if (sb->len + n + 1 > sb->cap) {
-        size_t newcap = sb->cap * 2;
+        size_t newcap = (sb->cap > 0) ? sb->cap * 2 : 256;
         while (newcap < sb->len + n + 1) {
             newcap *= 2;
         }
@@ -74,6 +74,7 @@ static int OLLAMA_STRBUFAPPEND(OLLAMASTRBUF *sb, const char *str, size_t n)
         sb->data = newdata;
         sb->cap = newcap;
     }
+
     memcpy(sb->data + sb->len, str, n);
     sb->len += n;
     sb->data[sb->len] = '\0';
@@ -138,46 +139,142 @@ static char *OLLAMA_EXTRACTCONTENT(const char *jsonline)
             pos++;
             if (*pos == '\0') break;
             switch (*pos) {
-                case '\"': OLLAMA_STRBUFAPPEND(&out, "\"", 1); break;
-                case '\\': OLLAMA_STRBUFAPPEND(&out, "\\", 1); break;
-                case '/':  OLLAMA_STRBUFAPPEND(&out, "/", 1); break;
-                case 'b':  OLLAMA_STRBUFAPPEND(&out, "\b", 1); break;
-                case 'f':  OLLAMA_STRBUFAPPEND(&out, "\f", 1); break;
-                case 'n':  OLLAMA_STRBUFAPPEND(&out, "\n", 1); break;
-                case 'r':  OLLAMA_STRBUFAPPEND(&out, "\r", 1); break;
-                case 't':  OLLAMA_STRBUFAPPEND(&out, "\t", 1); break;
+                case '\"': if (OLLAMA_STRBUFAPPEND(&out, "\"", 1) != 0) { OLLAMA_STRBUFFREE(&out); return NULL; } break;
+                case '\\': if (OLLAMA_STRBUFAPPEND(&out, "\\", 1) != 0) { OLLAMA_STRBUFFREE(&out); return NULL; } break;
+                case '/':  if (OLLAMA_STRBUFAPPEND(&out, "/", 1) != 0)  { OLLAMA_STRBUFFREE(&out); return NULL; } break;
+                case 'b':  if (OLLAMA_STRBUFAPPEND(&out, "\b", 1) != 0) { OLLAMA_STRBUFFREE(&out); return NULL; } break;
+                case 'f':  if (OLLAMA_STRBUFAPPEND(&out, "\f", 1) != 0) { OLLAMA_STRBUFFREE(&out); return NULL; } break;
+                case 'n':  if (OLLAMA_STRBUFAPPEND(&out, "\n", 1) != 0) { OLLAMA_STRBUFFREE(&out); return NULL; } break;
+                case 'r':  if (OLLAMA_STRBUFAPPEND(&out, "\r", 1) != 0) { OLLAMA_STRBUFFREE(&out); return NULL; } break;
+                case 't':  if (OLLAMA_STRBUFAPPEND(&out, "\t", 1) != 0) { OLLAMA_STRBUFFREE(&out); return NULL; } break;
                 case 'u': {
                     unsigned int codepoint = 0;
                     if (sscanf(pos + 1, "%4x", &codepoint) == 1) {
                         char utf8[4];
                         if (codepoint <= 0x7F) {
                             utf8[0] = (char)codepoint;
-                            OLLAMA_STRBUFAPPEND(&out, utf8, 1);
+                            if (OLLAMA_STRBUFAPPEND(&out, utf8, 1) != 0) { OLLAMA_STRBUFFREE(&out); return NULL; }
                         } else if (codepoint <= 0x7FF) {
                             utf8[0] = (char)(0xC0 | ((codepoint >> 6) & 0x1F));
                             utf8[1] = (char)(0x80 | (codepoint & 0x3F));
-                            OLLAMA_STRBUFAPPEND(&out, utf8, 2);
+                            if (OLLAMA_STRBUFAPPEND(&out, utf8, 2) != 0) { OLLAMA_STRBUFFREE(&out); return NULL; }
                         } else {
                             utf8[0] = (char)(0xE0 | ((codepoint >> 12) & 0x0F));
                             utf8[1] = (char)(0x80 | ((codepoint >> 6) & 0x3F));
                             utf8[2] = (char)(0x80 | (codepoint & 0x3F));
-                            OLLAMA_STRBUFAPPEND(&out, utf8, 3);
+                            if (OLLAMA_STRBUFAPPEND(&out, utf8, 3) != 0) { OLLAMA_STRBUFFREE(&out); return NULL; }
                         }
                         pos += 4;
                     }
                     break;
                 }
                 default:
-                    OLLAMA_STRBUFAPPEND(&out, pos, 1);
+                    if (OLLAMA_STRBUFAPPEND(&out, pos, 1) != 0) { OLLAMA_STRBUFFREE(&out); return NULL; }
                     break;
             }
         } else {
-            OLLAMA_STRBUFAPPEND(&out, pos, 1);
+            if (OLLAMA_STRBUFAPPEND(&out, pos, 1) != 0) { OLLAMA_STRBUFFREE(&out); return NULL; }
         }
         pos++;
     }
 
     return out.data; /* Caller owns and must free() */
+}
+
+/* Emits complete sentences/clauses as soon as a boundary arrives */
+static void OLLAMA_EXTRACTSENTENCES(OLLAMASTREAMCTX *ctx, const char *text)
+{
+    if (ctx == NULL || text == NULL || text[0] == '\0') return;
+
+    if (OLLAMA_STRBUFAPPENDSTR(&ctx->sentencebuf, text) != 0) {
+        ctx->parseerror = 1;
+        return;
+    }
+
+    char *buf_start = ctx->sentencebuf.data + ctx->sentencebuf.pos;
+    char *sent_start = buf_start;
+    char *p = buf_start;
+
+    while (*p != '\0') {
+        int is_terminal = (*p == '.' || *p == '!' || *p == '?') &&
+                          (*(p + 1) == ' ' || *(p + 1) == '\n' ||
+                           *(p + 1) == '\t' || *(p + 1) == '\0');
+        int is_newline_break = (*p == '\n');
+
+        if (is_terminal || is_newline_break) {
+            while (*sent_start == ' ' || *sent_start == '\t' || *sent_start == '\n') {
+                sent_start++;
+            }
+
+            size_t sentence_len = (p >= sent_start) ? (size_t)(p - sent_start) + 1 : 0;
+            if (sentence_len > 0) {
+                char *sentence = (char *)malloc(sentence_len + 1);
+                if (sentence == NULL) {
+                    ctx->parseerror = 1;
+                    return;
+                }
+
+                memcpy(sentence, sent_start, sentence_len);
+                sentence[sentence_len] = '\0';
+
+                if (is_newline_break && sentence_len > 0 && sentence[sentence_len - 1] == '\n') {
+                    sentence[sentence_len - 1] = '\0';
+                }
+
+                char *next = p + 1;
+                while (*next == ' ' || *next == '\t' || *next == '\n') {
+                    next++;
+                }
+
+                ctx->sentencebuf.pos = (size_t)(next - ctx->sentencebuf.data);
+                sent_start = next;
+                p = next;
+
+                if (sentence[0] != '\0' && ctx->sentencecallback != NULL) {
+                    ctx->sentencecallback(sentence, ctx->userdata);
+                }
+                free(sentence);
+                continue;
+            }
+        }
+        p++;
+    }
+
+    if (ctx->sentencebuf.pos >= ctx->sentencebuf.len) {
+        ctx->sentencebuf.pos = 0;
+        ctx->sentencebuf.len = 0;
+        ctx->sentencebuf.data[0] = '\0';
+    } else if (ctx->sentencebuf.pos >= ctx->sentencebuf.cap / 2) {
+        OLLAMA_STRBUFCOMPACT(&ctx->sentencebuf);
+    }
+}
+
+/* Flushes any remaining partial sentence in sentencebuf */
+static void OLLAMA_FLUSHSENTENCE(OLLAMASTREAMCTX *ctx)
+{
+    if (ctx == NULL || ctx->sentencebuf.data == NULL) return;
+
+    if (ctx->sentencebuf.len > ctx->sentencebuf.pos) {
+        if (ctx->sentencecallback != NULL) {
+            ctx->sentencecallback(ctx->sentencebuf.data + ctx->sentencebuf.pos, ctx->userdata);
+        }
+    }
+    ctx->sentencebuf.pos = 0;
+    ctx->sentencebuf.len = 0;
+    ctx->sentencebuf.data[0] = '\0';
+}
+
+static int OLLAMA_ISDONEJSONLINE(const char *jsonline)
+{
+    if (jsonline == NULL) return 0;
+    const char *pos = strstr(jsonline, "\"done\"");
+    if (pos == NULL) return 0;
+
+    pos += strlen("\"done\"");
+    while (*pos == ' ' || *pos == '\t' || *pos == ':') {
+        pos++;
+    }
+    return (strncmp(pos, "true", 4) == 0);
 }
 
 static void OLLAMA_FREEMESSAGE(void *data)
@@ -191,14 +288,7 @@ static void OLLAMA_FREEMESSAGE(void *data)
 
 static size_t OLLAMA_COUNTHISTORY(LINKEDLIST *list)
 {
-    size_t count = 0;
-    if (list == NULL) return 0;
-    LINKEDLIST_RESET(list);
-    while (LINKEDLIST_WALK(list)) {
-        count++;
-    }
-    LINKEDLIST_RESET(list);
-    return count;
+    return LINKEDLIST_COUNT(list);
 }
 
 /* libcurl write callback to process NDJSON streaming lines */
@@ -206,6 +296,7 @@ static size_t OLLAMA_CURLWRITECB(char *ptr, size_t size, size_t nmemb, void *use
 {
     size_t total = size * nmemb;
     OLLAMASTREAMCTX *ctx = (OLLAMASTREAMCTX *)userdata;
+    if (ctx == NULL) return 0;
 
     if (OLLAMA_STRBUFAPPEND(&ctx->linebuf, ptr, total) != 0) {
         ctx->parseerror = 1;
@@ -213,25 +304,48 @@ static size_t OLLAMA_CURLWRITECB(char *ptr, size_t size, size_t nmemb, void *use
     }
 
     char *newline = NULL;
-    while ((newline = strchr(ctx->linebuf.data, '\n')) != NULL) {
+    while ((newline = strchr(ctx->linebuf.data + ctx->linebuf.pos, '\n')) != NULL) {
         *newline = '\0';
-        if (ctx->linebuf.data[0] != '\0') {
-            char *chunk = OLLAMA_EXTRACTCONTENT(ctx->linebuf.data);
+        if (newline > (ctx->linebuf.data + ctx->linebuf.pos) && *(newline - 1) == '\r') {
+            *(newline - 1) = '\0';
+        }
+
+        char *line = ctx->linebuf.data + ctx->linebuf.pos;
+        if (line[0] != '\0') {
+            char *chunk = OLLAMA_EXTRACTCONTENT(line);
             if (chunk != NULL) {
                 if (chunk[0] != '\0') {
-                    OLLAMA_STRBUFAPPENDSTR(&ctx->fullresponse, chunk);
-                    if (ctx->callback != NULL) {
-                        ctx->callback(chunk, ctx->userdata);
+                    if (OLLAMA_STRBUFAPPENDSTR(&ctx->fullresponse, chunk) != 0) {
+                        ctx->parseerror = 1;
+                        free(chunk);
+                        return 0;
+                    }
+                    if (ctx->tokencallback != NULL) {
+                        ctx->tokencallback(chunk, ctx->userdata);
+                    }
+                    OLLAMA_EXTRACTSENTENCES(ctx, chunk);
+                    if (ctx->parseerror != 0) {
+                        free(chunk);
+                        return 0;
                     }
                 }
                 free(chunk);
             }
+
+            if (OLLAMA_ISDONEJSONLINE(line)) {
+                OLLAMA_FLUSHSENTENCE(ctx);
+            }
         }
 
-        size_t consumed = (size_t)(newline - ctx->linebuf.data) + 1;
-        size_t remaining = ctx->linebuf.len - consumed;
-        memmove(ctx->linebuf.data, newline + 1, remaining + 1);
-        ctx->linebuf.len = remaining;
+        ctx->linebuf.pos = (size_t)(newline - ctx->linebuf.data) + 1;
+    }
+
+    if (ctx->linebuf.pos >= ctx->linebuf.len) {
+        ctx->linebuf.pos = 0;
+        ctx->linebuf.len = 0;
+        ctx->linebuf.data[0] = '\0';
+    } else if (ctx->linebuf.pos >= ctx->linebuf.cap / 2) {
+        OLLAMA_STRBUFCOMPACT(&ctx->linebuf);
     }
 
     return total;
@@ -240,28 +354,20 @@ static size_t OLLAMA_CURLWRITECB(char *ptr, size_t size, size_t nmemb, void *use
 /* Serializes the OLLAMA struct and its linked-list history into a JSON request body */
 static char *OLLAMA_BUILDPAYLOAD(OLLAMA *client)
 {
+    if (client == NULL) return NULL;
+
     OLLAMASTRBUF json;
     if (OLLAMA_STRBUFINIT(&json, 1024) != 0) return NULL;
 
-    OLLAMA_STRBUFAPPENDSTR(&json, "{\"model\":");
-    OLLAMA_JSONAPPENDESCAPED(&json, client->model);
-    OLLAMA_STRBUFAPPENDSTR(&json, ",\"stream\":true,\"messages\":[");
+    if (OLLAMA_STRBUFAPPENDSTR(&json, "{\"model\":") != 0 ||
+        OLLAMA_JSONAPPENDESCAPED(&json, client->model) != 0 ||
+        OLLAMA_STRBUFAPPENDSTR(&json, ",\"stream\":true,\"messages\":[") != 0) {
+        OLLAMA_STRBUFFREE(&json);
+        return NULL;
+    }
 
-    /*
-     * Note: LINKEDLIST_INSERT prepends new items to the head (newest first).
-     * We build a temporary reversed list using LINKEDLIST_INSERT so we walk
-     * messages in chronological order (oldest -> newest) without relying on
-     * LINKEDLIST_REVERT's signature mismatch in linkedlist.c.
-     */
-    LINKEDLIST *chrono = LINKEDLIST_CREATE();
+    LINKEDLIST *chrono = LINKEDLIST_REVERT(client->history);
     if (chrono != NULL) {
-        LINKEDLIST_RESET(client->history);
-        while (LINKEDLIST_WALK(client->history)) {
-            void *msg = LINKEDLIST_GET(client->history);
-            LINKEDLIST_INSERT(chrono, msg);
-        }
-        LINKEDLIST_RESET(client->history);
-
         int first = 1;
         LINKEDLIST_RESET(chrono);
         while (LINKEDLIST_WALK(chrono)) {
@@ -269,31 +375,84 @@ static char *OLLAMA_BUILDPAYLOAD(OLLAMA *client)
             if (msg == NULL || msg->role == NULL || msg->content == NULL) continue;
 
             if (!first) {
-                OLLAMA_STRBUFAPPENDSTR(&json, ",");
+                if (OLLAMA_STRBUFAPPENDSTR(&json, ",") != 0) {
+                    LINKEDLIST_FREE(chrono, NULL);
+                    OLLAMA_STRBUFFREE(&json);
+                    return NULL;
+                }
             }
             first = 0;
 
-            OLLAMA_STRBUFAPPENDSTR(&json, "{\"role\":");
-            OLLAMA_JSONAPPENDESCAPED(&json, msg->role);
-            OLLAMA_STRBUFAPPENDSTR(&json, ",\"content\":");
-            OLLAMA_JSONAPPENDESCAPED(&json, msg->content);
-            OLLAMA_STRBUFAPPENDSTR(&json, "}");
+            if (OLLAMA_STRBUFAPPENDSTR(&json, "{\"role\":") != 0 ||
+                OLLAMA_JSONAPPENDESCAPED(&json, msg->role) != 0 ||
+                OLLAMA_STRBUFAPPENDSTR(&json, ",\"content\":") != 0 ||
+                OLLAMA_JSONAPPENDESCAPED(&json, msg->content) != 0 ||
+                OLLAMA_STRBUFAPPENDSTR(&json, "}") != 0) {
+                LINKEDLIST_FREE(chrono, NULL);
+                OLLAMA_STRBUFFREE(&json);
+                return NULL;
+            }
         }
-
-        /* Pass NULL so we only free the temporary wrapper nodes, not the messages */
         LINKEDLIST_FREE(chrono, NULL);
     }
 
-    OLLAMA_STRBUFAPPENDSTR(&json, "]}");
+    if (OLLAMA_STRBUFAPPENDSTR(&json, "]}") != 0) {
+        OLLAMA_STRBUFFREE(&json);
+        return NULL;
+    }
+
     return json.data;
+}
+
+static void OLLAMA_CLEANUPSTREAM(OLLAMA *client)
+{
+    if (client == NULL) return;
+
+    if (client->multi != NULL && client->curl != NULL) {
+        curl_multi_remove_handle(client->multi, client->curl);
+    }
+    if (client->multi != NULL) {
+        curl_multi_cleanup(client->multi);
+        client->multi = NULL;
+    }
+    if (client->headers != NULL) {
+        curl_slist_free_all(client->headers);
+        client->headers = NULL;
+    }
+    if (client->curl != NULL) {
+        curl_easy_cleanup(client->curl);
+        client->curl = NULL;
+    }
+
+    OLLAMA_STRBUFFREE(&client->ctx.linebuf);
+    OLLAMA_STRBUFFREE(&client->ctx.sentencebuf);
+    OLLAMA_STRBUFFREE(&client->ctx.fullresponse);
+    memset(&client->ctx, 0, sizeof(client->ctx));
+
+    if (client->endpoint != NULL) {
+        free(client->endpoint);
+        client->endpoint = NULL;
+    }
+    if (client->payload != NULL) {
+        free(client->payload);
+        client->payload = NULL;
+    }
+
+    client->stream_active = 0;
+    client->still_running = 0;
+    client->got_easy_res = 0;
+    client->easy_res = CURLE_OK;
 }
 
 /* --- Public API Functions --- */
 
-OLLAMA *OLLAMA_CREATE(const char *baseurl, const char *model, size_t maxhistory)
+OLLAMA *OLLAMA_CREATE(const char *baseurl, const char *key, const char *model, size_t maxhistory)
 {
+    (void)key;
+
     OLLAMA *client = (OLLAMA *)malloc(sizeof(OLLAMA));
     if (client == NULL) return NULL;
+    memset(client, 0, sizeof(OLLAMA));
 
     client->baseurl = OLLAMA_STRDUP(baseurl != NULL ? baseurl : OLLAMADEFAULTURL);
     client->model = OLLAMA_STRDUP(model != NULL ? model : OLLAMADEFAULTMODEL);
@@ -305,13 +464,19 @@ OLLAMA *OLLAMA_CREATE(const char *baseurl, const char *model, size_t maxhistory)
         return NULL;
     }
 
-    curl_global_init(CURL_GLOBAL_DEFAULT);
+    if (curl_global_init(CURL_GLOBAL_DEFAULT) != CURLE_OK) {
+        OLLAMA_DESTROY(client);
+        return NULL;
+    }
+
     return client;
 }
 
 void OLLAMA_DESTROY(OLLAMA *client)
 {
     if (client == NULL) return;
+
+    OLLAMA_CLEANUPSTREAM(client);
 
     if (client->history != NULL) {
         LINKEDLIST_FREE(client->history, OLLAMA_FREEMESSAGE);
@@ -347,9 +512,11 @@ int OLLAMA_ADDHISTORY(OLLAMA *client, const char *role, const char *content)
         return -1;
     }
 
-    LINKEDLIST_INSERT(client->history, msg);
+    if (LINKEDLIST_INSERT(client->history, msg) != 0) {
+        OLLAMA_FREEMESSAGE(msg);
+        return -1;
+    }
 
-    /* Enforce max_history cap using LINKEDLIST_POPOLDEST */
     if (client->maxhistory > 0) {
         while (OLLAMA_COUNTHISTORY(client->history) > client->maxhistory) {
             OLLAMAMESSAGE *oldest = (OLLAMAMESSAGE *)LINKEDLIST_POPOLDEST(client->history);
@@ -372,80 +539,133 @@ void OLLAMA_CLEARHISTORY(OLLAMA *client)
     client->history = LINKEDLIST_CREATE();
 }
 
-int OLLAMA_CHATSTREAM(OLLAMA *client, const char *prompt, OLLAMA_STREAMCALLBACK callback, void *userdata)
+int OLLAMA_CHATSTREAM(
+    OLLAMA *client,
+    const char *prompt,
+    OLLAMATOKENCALLBACK tokencallback,
+    OLLAMASENTENCECALLBACK sentencecallback,
+    OLLAMACOMPLETECALLBACK completecallback,
+    void *userdata
+)
 {
-    if (client == NULL || prompt == NULL) return -1;
+    if (client == NULL) return -1;
 
-    /* 1. Store user message in linked list history */
-    if (OLLAMA_ADDHISTORY(client, "user", prompt) != 0) {
-        return -1;
+    if (prompt != NULL) {
+        if (client->stream_active) {
+            OLLAMA_CLEANUPSTREAM(client);
+        }
+
+        if (OLLAMA_ADDHISTORY(client, "user", prompt) != 0) {
+            return -1;
+        }
+
+        client->payload = OLLAMA_BUILDPAYLOAD(client);
+        if (client->payload == NULL) return -1;
+
+        size_t urllen = strlen(client->baseurl) + strlen("/api/chat") + 1;
+        client->endpoint = (char *)malloc(urllen);
+        if (client->endpoint == NULL) {
+            free(client->payload);
+            client->payload = NULL;
+            return -1;
+        }
+        snprintf(client->endpoint, urllen, "%s/api/chat", client->baseurl);
+
+        client->curl = curl_easy_init();
+        client->multi = curl_multi_init();
+        if (client->curl == NULL || client->multi == NULL) {
+            OLLAMA_CLEANUPSTREAM(client);
+            return -1;
+        }
+
+        memset(&client->ctx, 0, sizeof(client->ctx));
+        client->ctx.tokencallback = tokencallback;
+        client->ctx.sentencecallback = sentencecallback;
+        client->ctx.completecallback = completecallback;
+        client->ctx.userdata = userdata;
+
+        if (OLLAMA_STRBUFINIT(&client->ctx.linebuf, 512) != 0 ||
+            OLLAMA_STRBUFINIT(&client->ctx.sentencebuf, 256) != 0 ||
+            OLLAMA_STRBUFINIT(&client->ctx.fullresponse, 1024) != 0) {
+            OLLAMA_CLEANUPSTREAM(client);
+            return -1;
+        }
+
+        client->headers = curl_slist_append(NULL, "Content-Type: application/json");
+        if (client->headers == NULL) {
+            OLLAMA_CLEANUPSTREAM(client);
+            return -1;
+        }
+
+        curl_easy_setopt(client->curl, CURLOPT_URL, client->endpoint);
+        curl_easy_setopt(client->curl, CURLOPT_HTTPHEADER, client->headers);
+        curl_easy_setopt(client->curl, CURLOPT_POSTFIELDS, client->payload);
+        curl_easy_setopt(client->curl, CURLOPT_TCP_NODELAY, 1L);
+        curl_easy_setopt(client->curl, CURLOPT_BUFFERSIZE, 1024L);
+        curl_easy_setopt(client->curl, CURLOPT_WRITEFUNCTION, OLLAMA_CURLWRITECB);
+        curl_easy_setopt(client->curl, CURLOPT_WRITEDATA, &client->ctx);
+
+        curl_multi_add_handle(client->multi, client->curl);
+
+        client->stream_active = 1;
+        client->still_running = 1;
+        client->got_easy_res = 0;
+        client->easy_res = CURLE_OK;
     }
 
-    /* 2. Build JSON payload containing full conversation history */
-    char *payload = OLLAMA_BUILDPAYLOAD(client);
-    if (payload == NULL) return -1;
-
-    /* 3. Construct endpoint URL */
-    size_t urllen = strlen(client->baseurl) + strlen("/api/chat") + 1;
-    char *endpoint = (char *)malloc(urllen);
-    if (endpoint == NULL) {
-        free(payload);
-        return -1;
-    }
-    snprintf(endpoint, urllen, "%s/api/chat", client->baseurl);
-
-    /* 4. Prepare libcurl request and streaming context */
-    CURL *curl = curl_easy_init();
-    if (curl == NULL) {
-        free(endpoint);
-        free(payload);
-        return -1;
+    if (!client->stream_active) {
+        return 0;
     }
 
-    OLLAMASTREAMCTX ctx;
-    memset(&ctx, 0, sizeof(ctx));
-    ctx.callback = callback;
-    ctx.userdata = userdata;
-
-    if (OLLAMA_STRBUFINIT(&ctx.linebuf, 512) != 0 ||
-        OLLAMA_STRBUFINIT(&ctx.fullresponse, 1024) != 0) {
-        OLLAMA_STRBUFFREE(&ctx.linebuf);
-        OLLAMA_STRBUFFREE(&ctx.fullresponse);
-        curl_easy_cleanup(curl);
-        free(endpoint);
-        free(payload);
-        return -1;
-    }
-
-    struct curl_slist *headers = NULL;
-    headers = curl_slist_append(headers, "Content-Type: application/json");
-
-    curl_easy_setopt(curl, CURLOPT_URL, endpoint);
-    curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
-    curl_easy_setopt(curl, CURLOPT_POSTFIELDS, payload);
-    curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, OLLAMA_CURLWRITECB);
-    curl_easy_setopt(curl, CURLOPT_WRITEDATA, &ctx);
-
-    CURLcode res = curl_easy_perform(curl);
-    long httpcode = 0;
-    curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &httpcode);
-
-    int status = 0;
-    if (res != CURLE_OK || ctx.parseerror != 0 || httpcode < 200 || httpcode >= 300) {
-        status = -1;
-    } else if (ctx.fullresponse.data != NULL && ctx.fullresponse.len > 0) {
-        /* 5. Append assistant's complete streamed reply to history */
-        if (OLLAMA_ADDHISTORY(client, "assistant", ctx.fullresponse.data) != 0) {
-            status = -1;
+    CURLMcode mres = CURLM_OK;
+    if (client->still_running) {
+        mres = curl_multi_perform(client->multi, &client->still_running);
+        if (mres != CURLM_OK) {
+            OLLAMA_CLEANUPSTREAM(client);
+            return -1;
         }
     }
 
-    curl_slist_free_all(headers);
-    curl_easy_cleanup(curl);
-    OLLAMA_STRBUFFREE(&ctx.linebuf);
-    OLLAMA_STRBUFFREE(&ctx.fullresponse);
-    free(endpoint);
-    free(payload);
+    CURLMsg *msg = NULL;
+    int msgs_left = 0;
+    while ((msg = curl_multi_info_read(client->multi, &msgs_left)) != NULL) {
+        if (msg->msg == CURLMSG_DONE && msg->easy_handle == client->curl) {
+            client->easy_res = msg->data.result;
+            client->got_easy_res = 1;
+            client->still_running = 0;
+        }
+    }
 
+    if (client->still_running) {
+        int numfds = 0;
+        mres = curl_multi_poll(client->multi, NULL, 0, 0, &numfds);
+        if (mres != CURLM_OK) {
+            OLLAMA_CLEANUPSTREAM(client);
+            return -1;
+        }
+        return 1;
+    }
+
+    long httpcode = 0;
+    curl_easy_getinfo(client->curl, CURLINFO_RESPONSE_CODE, &httpcode);
+
+    int status = 0;
+    if (mres != CURLM_OK || !client->got_easy_res || client->easy_res != CURLE_OK ||
+        client->ctx.parseerror != 0 || httpcode < 200 || httpcode >= 300) {
+        status = -1;
+    } else {
+        OLLAMA_FLUSHSENTENCE(&client->ctx);
+
+        if (client->ctx.fullresponse.data != NULL && client->ctx.fullresponse.len > 0) {
+            if (OLLAMA_ADDHISTORY(client, "assistant", client->ctx.fullresponse.data) != 0) {
+                status = -1;
+            }
+            if (client->ctx.completecallback != NULL) {
+                client->ctx.completecallback(client->ctx.fullresponse.data, client->ctx.userdata);
+            }
+        }
+    }
+
+    OLLAMA_CLEANUPSTREAM(client);
     return status;
 }

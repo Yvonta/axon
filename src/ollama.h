@@ -1,7 +1,67 @@
 #pragma once
 
 #include <stddef.h>
+#include <stdlib.h>
+#include <stdio.h>
+#include <string.h>
+#include <curl/curl.h>
+
 #include "linkedlist.h"
+
+
+#define OLLAMADEFAULTURL   "http://localhost:11434"
+#define OLLAMADEFAULTMODEL "llama3.2"
+
+/**
+ * Callback invoked for each streamed token/chunk received from Ollama.
+ *
+ * @param chunk     Null-terminated string containing the new text chunk.
+ * @param user_data Optional user context passed to OLLAMA_CHAT_STREAM.
+ */
+typedef void (*OLLAMATOKENCALLBACK)(const char *token, void *userdata);
+typedef void (*OLLAMASENTENCECALLBACK)(const char *sentence, void *userdata);
+typedef void (*OLLAMACOMPLETECALLBACK)(const char *full_text, void *userdata);
+
+
+/* Internal dynamic string buffer with a non-moving read offset */
+typedef struct OLLAMASTRBUF {
+    char *data;
+    size_t len;
+    size_t pos;
+    size_t cap;
+} OLLAMASTRBUF;
+
+/* Internal context passed to libcurl's write callback */
+typedef struct OLLAMASTREAMCTX {
+    OLLAMASTRBUF linebuf;
+    OLLAMASTRBUF sentencebuf;
+    OLLAMASTRBUF fullresponse;
+    OLLAMATOKENCALLBACK tokencallback;
+    OLLAMASENTENCECALLBACK sentencecallback;
+    OLLAMACOMPLETECALLBACK completecallback;
+    void *userdata;
+    int parseerror;
+} OLLAMASTREAMCTX;
+
+/* Active non-blocking stream state stored on OLLAMA client */
+typedef struct OLLAMA {
+    char             *baseurl;
+    char             *model;
+    LINKEDLIST       *history;
+    size_t            maxhistory;
+
+    int               stream_active;
+    int               still_running;
+    int               got_easy_res;
+    CURL             *curl;
+    CURLM            *multi;
+    struct curl_slist *headers;
+    char             *payload;
+    char             *endpoint;
+    CURLcode          easy_res;
+    OLLAMASTREAMCTX   ctx;
+} OLLAMA;
+
 
 /**
  * Represents a single chat message in the Ollama conversation history.
@@ -12,24 +72,6 @@ typedef struct OLLAMAMESSAGE {
 } OLLAMAMESSAGE;
 
 /**
- * Callback invoked for each streamed token/chunk received from Ollama.
- *
- * @param chunk     Null-terminated string containing the new text chunk.
- * @param user_data Optional user context passed to OLLAMA_CHAT_STREAM.
- */
-typedef void (*OLLAMA_STREAMCALLBACK)(const char *chunk, void *userdata);
-
-/**
- * Main Ollama client context holding connection config and in-memory history.
- */
-typedef struct OLLAMA {
-    char *baseurl;         /* e.g., "http://localhost:11434" */
-    char *model;            /* Defaults to "gemma3" */
-    LINKEDLIST *history;    /* Linked list storing OLLAMA_MESSAGE* items */
-    size_t maxhistory;     /* Optional cap on stored messages (0 = unlimited) */
-} OLLAMA;
-
-/**
  * Allocates and initializes a new OLLAMA client instance.
  *
  * @param base_url    Ollama server URL (pass NULL for "http://localhost:11434").
@@ -37,7 +79,7 @@ typedef struct OLLAMA {
  * @param max_history Maximum number of messages to retain in history (0 for unlimited).
  * @return            Pointer to a new OLLAMA struct, or NULL on allocation failure.
  */
-OLLAMA *OLLAMA_CREATE(const char *baseurl, const char *model, size_t max_history);
+OLLAMA *OLLAMA_CREATE(const char *baseurl, const char *key, const char *model, size_t max_history);
 
 /**
  * Frees all conversation history, internal strings, and the OLLAMA struct itself.
@@ -74,5 +116,12 @@ void OLLAMA_CLEARHISTORY(OLLAMA *client);
  * @param user_data Optional pointer passed through to the callback.
  * @return          0 on success, -1 on failure.
  */
-int OLLAMA_CHATSTREAM(OLLAMA *client, const char *prompt, OLLAMA_STREAMCALLBACK callback, void *user_data);
+int OLLAMA_CHATSTREAM(
+  OLLAMA *client, 
+  const char *prompt, 
+  OLLAMATOKENCALLBACK,
+  OLLAMASENTENCECALLBACK,
+  OLLAMACOMPLETECALLBACK,
+  void *userdata
+);
 

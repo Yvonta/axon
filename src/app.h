@@ -17,22 +17,19 @@
 #include "websocketserver.h"
 #include "buspackage.h"
 #include "grokstt.h"
-#include "grokllm.h"
+#include "llmmanager.h"
 #include "elevenlabstts.h"
 
 typedef struct
 {
-  char *env_elkey;
-  char *env_elvoice;
-  char *env_elmodel;
-  char *env_xaikey;
-  char *env_xaisttmodel;
-  char *env_xaillmmodel;
+  const char *envsttmodel;
+  const char *envsttkey;
+  
   int serial;
   BUSPACKAGE *bp;
   int pos;
   GROKSTT *gstt;
-  GROKLLM *gllm;
+  void *llm;
   ELEVENLABSTTSCONFIG ttsc;
   ELEVENLABSTTS *tts;
   BOOL loop;

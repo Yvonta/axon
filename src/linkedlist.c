@@ -3,20 +3,49 @@
 #include <pthread.h>
 static pthread_mutex_t log_lock = PTHREAD_MUTEX_INITIALIZER;
 
-// Pas insert aan om thread-safe te zijn
-void LINKEDLIST_INSERT(LINKEDLIST *v, void* data)
+LINKEDLIST *LINKEDLIST_CREATE(void)
 {
-    pthread_mutex_lock(&log_lock);
-    LINKEDLIST_NODE *new_node = malloc(sizeof(LINKEDLIST_NODE));
-    new_node->data = data;
-    new_node->next = (void*)v->list;
-    v->list = new_node;
-    pthread_mutex_unlock(&log_lock);
+    LINKEDLIST *v = (LINKEDLIST *)malloc(sizeof(LINKEDLIST));
+    if (v == NULL) {
+        return NULL;
+    }
+    v->list = NULL;
+    v->tail = NULL;
+    v->node = NULL;
+    v->count = 0;
+    return v;
 }
 
-// NIEUW: Haal het oudste bericht eruit (Pop van het einde)
-void* LINKEDLIST_POPOLDEST(LINKEDLIST *v)
+int LINKEDLIST_INSERT(LINKEDLIST *v, void *data)
 {
+    if (v == NULL) {
+        return -1;
+    }
+
+    pthread_mutex_lock(&log_lock);
+    LINKEDLIST_NODE *new_node = (LINKEDLIST_NODE *)malloc(sizeof(LINKEDLIST_NODE));
+    if (new_node == NULL) {
+        pthread_mutex_unlock(&log_lock);
+        return -1;
+    }
+
+    new_node->data = data;
+    new_node->next = v->list;
+    v->list = new_node;
+    if (v->tail == NULL) {
+        v->tail = new_node;
+    }
+    v->count++;
+    pthread_mutex_unlock(&log_lock);
+    return 0;
+}
+
+void *LINKEDLIST_POPOLDEST(LINKEDLIST *v)
+{
+    if (v == NULL) {
+        return NULL;
+    }
+
     pthread_mutex_lock(&log_lock);
     if (v->list == NULL) {
         pthread_mutex_unlock(&log_lock);
@@ -26,18 +55,27 @@ void* LINKEDLIST_POPOLDEST(LINKEDLIST *v)
     LINKEDLIST_NODE *curr = v->list;
     LINKEDLIST_NODE *prev = NULL;
 
-    // Loop naar het einde van de lijst
     while (curr->next != NULL) {
         prev = curr;
-        curr = (LINKEDLIST_NODE*)curr->next;
+        curr = curr->next;
     }
 
-    void* data = curr->data;
+    void *data = curr->data;
 
     if (prev == NULL) {
-        v->list = NULL; // Er was maar 1 item
+        v->list = NULL;
+        v->tail = NULL;
     } else {
-        prev->next = NULL; // Verwijder laatste item
+        prev->next = NULL;
+        v->tail = prev;
+    }
+
+    if (v->node == curr) {
+        v->node = NULL;
+    }
+
+    if (v->count > 0) {
+        v->count--;
     }
 
     free(curr);
@@ -45,97 +83,134 @@ void* LINKEDLIST_POPOLDEST(LINKEDLIST *v)
     return data;
 }
 
-LINKEDLIST *LINKEDLIST_CREATE()
-{
-  LINKEDLIST *v = malloc(sizeof(LINKEDLIST));
-  v->node = NULL;
-  v->list = NULL;
-  return v;
-}
-
 void LINKEDLIST_DESTROY(LINKEDLIST *v)
 {
+    LINKEDLIST_FREE(v, NULL);
 }
 
 LINKEDLIST *LINKEDLIST_REVERT(LINKEDLIST *v)
 {
-	LINKEDLIST *n = (LINKEDLIST *)malloc(sizeof(LINKEDLIST));
-	if(n == NULL)
-	{
-		return NULL;
-	}
-	LINKEDLIST_CREATE(n);
-	
-	LINKEDLIST_RESET(v);
-	while(LINKEDLIST_WALK(v))
-	{
-		void *data = LINKEDLIST_GET(v);
-		LINKEDLIST_INSERT(n, data);
-	}
-	LINKEDLIST_RESET(n);
-	return n;
-}
+    if (v == NULL) {
+        return NULL;
+    }
 
+    LINKEDLIST *n = LINKEDLIST_CREATE();
+    if (n == NULL) {
+        return NULL;
+    }
+
+    pthread_mutex_lock(&log_lock);
+    LINKEDLIST_NODE *curr = v->list;
+    while (curr != NULL) {
+        LINKEDLIST_NODE *copy = (LINKEDLIST_NODE *)malloc(sizeof(LINKEDLIST_NODE));
+        if (copy == NULL) {
+            pthread_mutex_unlock(&log_lock);
+            LINKEDLIST_FREE(n, NULL);
+            return NULL;
+        }
+        copy->data = curr->data;
+        copy->next = n->list;
+        n->list = copy;
+        if (n->tail == NULL) {
+            n->tail = copy;
+        }
+        n->count++;
+        curr = curr->next;
+    }
+    pthread_mutex_unlock(&log_lock);
+
+    LINKEDLIST_RESET(n);
+    return n;
+}
 
 BOOL LINKEDLIST_WALK(LINKEDLIST *v)
 {
-	if(v->node == NULL)
-		v->node = v->list;
-	else
-		v->node = (LINKEDLIST_NODE*)v->node->next;
-	if(v->node == NULL)
-		return FALSE;
+    if (v == NULL) {
+        return FALSE;
+    }
+    if (v->node == NULL) {
+        v->node = v->list;
+    } else {
+        v->node = v->node->next;
+    }
+    if (v->node == NULL) {
+        return FALSE;
+    }
     return TRUE;
 }
 
 void *LINKEDLIST_GET(LINKEDLIST *v)
 {
-	if(v->node == NULL)
-		return NULL;
-	return v->node->data;
+    if (v == NULL || v->node == NULL) {
+        return NULL;
+    }
+    return v->node->data;
 }
 
 void LINKEDLIST_RESET(LINKEDLIST *v)
 {
-	v->node = NULL;
+    if (v == NULL) {
+        return;
+    }
+    v->node = NULL;
 }
 
-void LIKEDLIST_FREEOBJECT(LINKEDLIST *v, void *object, void (*freeData)(void * object, void *data))
+size_t LINKEDLIST_COUNT(const LINKEDLIST *v)
 {
-  while(v->list != NULL)
-  {
-    v->node = (LINKEDLIST_NODE*)v->list->next;
-    if(v->list->data != NULL)
-        (*freeData)(object, v->list->data);
-    free(v->list);
-    v->list = v->node;
-  }
+    if (v == NULL) {
+        return 0;
+    }
+    return v->count;
+}
+
+void LIKEDLIST_FREEOBJECT(LINKEDLIST *v, void *object, void (*freeData)(void *object, void *data))
+{
+    if (v == NULL) {
+        return;
+    }
+
+    pthread_mutex_lock(&log_lock);
+    LINKEDLIST_NODE *curr = v->list;
+    while (curr != NULL) {
+        LINKEDLIST_NODE *next = curr->next;
+        if (curr->data != NULL && freeData != NULL) {
+            (*freeData)(object, curr->data);
+        }
+        free(curr);
+        curr = next;
+    }
+    v->list = NULL;
+    v->tail = NULL;
+    v->node = NULL;
+    v->count = 0;
+    pthread_mutex_unlock(&log_lock);
+
+    free(v);
 }
 
 void LINKEDLIST_FREE(LINKEDLIST *v, void (*freeData)(void *data))
 {
-    if (v == NULL) return;
+    if (v == NULL) {
+        return;
+    }
 
     pthread_mutex_lock(&log_lock);
-
-    // Free all nodes and their data
     LINKEDLIST_NODE *curr = v->list;
     while (curr != NULL) {
-        LINKEDLIST_NODE *next = (LINKEDLIST_NODE*)curr->next;
+        LINKEDLIST_NODE *next = curr->next;
         if (curr->data != NULL && freeData != NULL) {
             (*freeData)(curr->data);
         }
         free(curr);
         curr = next;
     }
-    
-    // Clear list pointers
-    v->list = NULL;
-    v->node = NULL;
 
+    v->list = NULL;
+    v->tail = NULL;
+    v->node = NULL;
+    v->count = 0;
     pthread_mutex_unlock(&log_lock);
 
-    // Finally, free the list structure itself to prevent memory leaks
     free(v);
 }
 
@@ -143,4 +218,3 @@ void LINKEDLIST_FREEFUN(void *data)
 {
     free(data);
 }
-
