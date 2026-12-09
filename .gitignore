@@ -57,3 +57,4 @@ dkms.conf
 
 # deb
 *.deb
+/build/

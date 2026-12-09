@@ -6,8 +6,10 @@
 #include <string.h>
 #include <curl/curl.h>
 
+#include "config.h"
+#include "commons.h"
 #include "linkedlist.h"
-
+#include "log.h"
 
 #define OLLAMADEFAULTURL   "http://localhost:11434"
 #define OLLAMADEFAULTMODEL "llama3.2"

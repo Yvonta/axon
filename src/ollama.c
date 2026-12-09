@@ -603,8 +603,18 @@ int OLLAMA_CHATSTREAM(
         }
         
         
-        char *apikeyhearder = strcat("API-Key: ", client->key);        
-        client->headers = curl_slist_append(client->headers, apikeyhearder);
+        const char *prefix = "API-Key: ";
+	size_t len = strlen(prefix) + strlen(client->key) + 1;
+
+	char *apikeyheader = malloc(len);
+	if (!apikeyheader) {
+	    E("Error: Handle allocation failure!");
+	    return -1;
+	}
+
+	snprintf(apikeyheader, len, "%s%s", prefix, client->key);
+
+        client->headers = curl_slist_append(client->headers, apikeyheader);
 
         curl_easy_setopt(client->curl, CURLOPT_URL, client->endpoint);
         curl_easy_setopt(client->curl, CURLOPT_HTTPHEADER, client->headers);
@@ -620,6 +630,8 @@ int OLLAMA_CHATSTREAM(
         client->still_running = 1;
         client->got_easy_res = 0;
         client->easy_res = CURLE_OK;
+        
+        free(apikeyheader);
     }
 
     if (!client->stream_active) {
