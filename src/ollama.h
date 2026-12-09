@@ -49,6 +49,7 @@ typedef struct OLLAMA {
     char             *model;
     LINKEDLIST       *history;
     size_t            maxhistory;
+    char             *key;
 
     int               stream_active;
     int               still_running;

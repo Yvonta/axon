@@ -458,6 +458,7 @@ OLLAMA *OLLAMA_CREATE(const char *baseurl, const char *key, const char *model, s
     client->model = OLLAMA_STRDUP(model != NULL ? model : OLLAMADEFAULTMODEL);
     client->history = LINKEDLIST_CREATE();
     client->maxhistory = maxhistory;
+    client->key = OLLAMA_STRDUP(key != NULL ? key : "");
 
     if (client->baseurl == NULL || client->model == NULL || client->history == NULL) {
         OLLAMA_DESTROY(client);
@@ -491,6 +492,11 @@ void OLLAMA_DESTROY(OLLAMA *client)
     if (client->model != NULL) {
         free(client->model);
         client->model = NULL;
+    }
+
+    if (client->key != NULL) {
+        free(client->key);
+        client->key = NULL;
     }
 
     free(client);
@@ -590,12 +596,15 @@ int OLLAMA_CHATSTREAM(
             OLLAMA_CLEANUPSTREAM(client);
             return -1;
         }
-
         client->headers = curl_slist_append(NULL, "Content-Type: application/json");
         if (client->headers == NULL) {
             OLLAMA_CLEANUPSTREAM(client);
             return -1;
         }
+        
+        
+        char *apikeyhearder = strcat("API-Key: ", client->key);        
+        client->headers = curl_slist_append(client->headers, apikeyhearder);
 
         curl_easy_setopt(client->curl, CURLOPT_URL, client->endpoint);
         curl_easy_setopt(client->curl, CURLOPT_HTTPHEADER, client->headers);
