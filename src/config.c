@@ -27,6 +27,8 @@ static void apply(CONFIG *v, const char *key, const char *value)
     if (strcmp(key, "port") == 0) set_int(&v->port, value);
     else if (strcmp(key, "apibaseurl") == 0) set_str(v->apibaseurl, (int)sizeof(v->apibaseurl), value);
     else if (strcmp(key, "cortexbaseurl") == 0) set_str(v->cortexbaseurl, (int)sizeof(v->cortexbaseurl), value);
+    else if (strcmp(key, "cortexapikey") == 0) set_str(v->cortexapikey, (int)sizeof(v->cortexapikey), value);
+    else if (strcmp(key, "sttlanguage") == 0) set_str(v->sttlanguage, (int)sizeof(v->sttlanguage), value);
     else if (strcmp(key, "subtitles") == 0) set_int(&v->subtitles, value);
     else if (strcmp(key, "certpath") == 0) set_str(v->certpath, (int)sizeof(v->certpath), value);
     else if (strcmp(key, "keypath") == 0) set_str(v->keypath, (int)sizeof(v->keypath), value);
@@ -83,8 +85,8 @@ CONFIG *CONFIG_CREATE(const char *path)
     }
 
     /* environment wins over the file */
-    const char *keys[] = {"port", "apibaseurl", "cortexbaseurl",
-                          "subtitles", "certpath", "keypath", NULL};
+    const char *keys[] = {"port", "apibaseurl", "cortexbaseurl", "cortexapikey",
+                          "sttlanguage", "subtitles", "certpath", "keypath", NULL};
     for (int i = 0; keys[i]; i++) apply_env(v, keys[i]);
 
     return v;

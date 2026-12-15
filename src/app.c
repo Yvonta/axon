@@ -826,7 +826,7 @@ static void APP_ONTTS(APP *v, SPEECHDONE *done)
   }
 }
 
-APP *APP_CREATE(const char *apibase, const char *cortexbase, BOOL subtitles)
+APP *APP_CREATE(const char *apibase, const char *cortexbase, const char *cortexapikey, const char *sttlanguage, BOOL subtitles)
 {
   APP *v = malloc(sizeof(APP));
   if(!v)
@@ -844,7 +844,7 @@ APP *APP_CREATE(const char *apibase, const char *cortexbase, BOOL subtitles)
     free(v);
     return NULL;
   }
-  v->speech = SPEECH_CREATE(cortexbase);
+  v->speech = SPEECH_CREATE(cortexbase, cortexapikey, sttlanguage);
   if(!v->speech)
   {
     YVONTAAPI_DESTROY(v->api);

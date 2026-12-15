@@ -232,3 +232,116 @@ Verification:
   recreated from scratch (schema + seed_fixtures.py); the
   seed script's APIKEY constant was refreshed from the new
   --create-apitoken output, as that script's header intends.
+
+## 2026-12-15 (evening) - Cortex connection fixed: API key, real TTS shape, streaming STT
+
+Dirk, testing on a bigger GPU machine, reported that Axon did not
+connect properly with Cortex, that there was nowhere in Axon's
+config to enter a Cortex token, and that speech-to-text went
+wrong (he suspected Cortex STT could not stream). He also asked
+why his STT quality was poor (words missed entirely) and whether
+the language could be pinned. The Cortex repo
+(github.com/Yvonta/cortex) was cloned read-only and read; the
+diagnosis, all confirmed in Cortex's code:
+
+1. **Auth.** Cortex requires the header `API-Key: <key>` on
+   every endpoint (global FastAPI dependency in cortex.py;
+   the key is Cortex's `API_KEY` environment variable, 401
+   without it). Axon sent no key anywhere and had no config
+   key for one - every live Cortex call was refused. Dirk's
+   first suspicion was correct.
+2. **STT was not streaming.** Cortex only had
+   `POST /v1/audio/transcriptions` (one uploaded file per
+   request, JSON `{text}` back). Axon faked partials by
+   re-posting the whole buffer every 1.5 s. Dirk's second
+   suspicion was correct too.
+3. **TTS shape was wrong.** Axon posted JSON
+   `{text, voice}`; Cortex's `/api/v1/tts/stream` takes form
+   fields and defaults to mp3. It needs `format=pcm` +
+   `sample_rate=16000` to return the raw PCM Axon works in,
+   and voice cloning takes the sample as a `voice_file`
+   upload, not a voice-id string.
+4. **STT quality.** Cortex hardcoded openai-whisper's
+   `base` model, left the language to per-request
+   auto-detection and decoded with the defaults (greedy) -
+   a weak model for Dutch plus a weak setup; missed words
+   are the expected outcome. Fixed on the Cortex side (see
+   the Cortex tree delivered alongside): model configurable
+   via `WHISPER_MODEL` with default `large-v3`, finals
+   decoded with beam_size 5, an energy silence gate so
+   silence is never transcribed (openai-whisper has no VAD
+   filter; hallucinated text on silence is the known
+   failure), and a new streaming endpoint that transcribes
+   a growing utterance buffer instead of tiny chunks.
+
+Changes in Axon:
+
+- New config keys, loaded the shared way (defaults ->
+  axon.conf -> AXON_ env): `cortexapikey` (sent as the
+  `API-Key` header on every Cortex call, HTTP and the
+  WebSocket handshake; never logged; empty = no header) and
+  `sttlanguage` (empty = Whisper auto-detect; sent in the
+  stream's start message and as the segment request's
+  `language` form field). Per-user language (from
+  userresolve or the hello) is the natural follow-up and is
+  deliberately NOT built here - it needs a design decision.
+- STT now streams for real: one persistent WebSocket per
+  human speaker to Cortex's new
+  `/v1/audio/transcriptions/stream`, run by the STT thread;
+  partials are delivered as non-final text while the human
+  is still speaking, the final transcript (metered on the
+  segment length) at endstream. The client side is
+  libwebsockets, NOT libcurl: the libcurl in common distro
+  builds exports curl_ws_* but has no ws:// protocol
+  compiled in (verified on Ubuntu's 8.5.0). Two lws details
+  worth remembering: the connect-info userdata arrives as
+  the callback's `user` argument (lws_get_opaque_user_data
+  stays NULL for client connections), and lws_service with
+  timeout 0 waits for the next lws-scheduled event (up to
+  ~30 s) - the STT thread therefore services with a bounded
+  10 ms and PCMIN/ENDUTTERANCE wake it with
+  lws_cancel_service. The stream context also sets
+  http_proxy_address="" so an http_proxy environment
+  variable can never hijack the Cortex connection.
+- Fallback kept and automatic: if the stream cannot be
+  opened or dies (or its final does not arrive within
+  15 s), the speaker's parked segment goes out through the
+  original per-segment POST endpoint (WAV upload) and later
+  utterances use that path until a fresh utterance retries
+  the stream.
+- TTS rewritten to the real contract: multipart form
+  (text, format=pcm, sample_rate=16000), the clone's voice
+  sample fetched once per voicesampleref (URL or file path,
+  cached per clone) and uploaded as voice_file; without a
+  usable sample Cortex's default voice speaks. The PCM
+  answer is used as-is (a WAV body is still unwrapped
+  defensively).
+- tests/mockcortex.py now enforces the real contract
+  (FastAPI: API-Key required and counted, STT only as a WAV
+  upload, TTS only as form fields with format=pcm and
+  sample_rate=16000 - JSON gets a 422 - plus the WebSocket
+  streaming endpoint, removable via MOCKCORTEX_NOSTREAM=1).
+  tests/fakeapi.py is a small stand-in Yvonta API
+  (userresolve + map geometry, same shapes as the real one)
+  used only when no real API is listening on 18080.
+
+Verification:
+- Release and ASan builds: -Wall -Wextra, zero warnings.
+- Suite: 20/20 on both builds - the original checks
+  (hello/resolve, presence, movement caps, room isolation,
+  bye/disconnect, hostile frames) plus the speech checks:
+  partial transcript while speaking, exactly one streamed
+  final with no segment POST, stream start carries the
+  configured language (nl), TTS once with form fields
+  pcm/16000, no TTS without a human in the hearing set,
+  (g) an Axon without cortexapikey gets hello but no
+  transcript (Cortex refuses, unauthorized counted), and
+  (h) with the streaming endpoint absent the fallback POST
+  still delivers the final, language field included.
+- Environment note: this run used tests/fakeapi.py as the
+  API - MariaDB and the C API's runtime libraries were not
+  available on this VM at the time. The resolve/geometry
+  contract Axon consumes did not change in this round; the
+  original 17/17 against the real API stands above. Live
+  Cortex on Dirk's GPU machine (real Whisper/Chatterbox)
+  is not testable from here.

@@ -77,7 +77,7 @@ int main(int argc, char **argv)
     subtitles = TRUE;
   }
 
-  app = APP_CREATE(config->apibaseurl, config->cortexbaseurl, subtitles);
+  app = APP_CREATE(config->apibaseurl, config->cortexbaseurl, config->cortexapikey, config->sttlanguage, subtitles);
   if(!app)
   {
     E("ERROR: Creating app failed!");

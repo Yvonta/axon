@@ -11,12 +11,9 @@ endif()
 option(AXON_ASAN "Build with AddressSanitizer/UBSan" OFF)
 
 find_package(Threads REQUIRED)
-find_package(OpenSSL REQUIRED)
-find_package(ZLIB REQUIRED)
 
 find_library(WEBSOCKETS_LIBRARY NAMES websockets REQUIRED)
 find_library(CURL_LIBRARY NAMES curl REQUIRED)
-find_library(NGHTTP2_LIBRARY NAMES nghttp2 REQUIRED)
 find_library(CJSON_LIBRARY NAMES cjson REQUIRED)
 find_path(CJSON_INCLUDE_DIR NAMES cjson/cJSON.h REQUIRED)
 
@@ -44,12 +41,7 @@ target_link_libraries(axon PRIVATE
   Threads::Threads
   ${WEBSOCKETS_LIBRARY}
   ${CURL_LIBRARY}
-  ${NGHTTP2_LIBRARY}
-  OpenSSL::SSL
-  OpenSSL::Crypto
   ${CJSON_LIBRARY}
-  ZLIB::ZLIB
-  z
   m
 )
 
@@ -59,9 +51,3 @@ if(AXON_ASAN)
 endif()
 
 install(TARGETS axon RUNTIME DESTINATION bin)
-
-set(CPACK_GENERATOR "DEB")
-set(CPACK_PACKAGE_NAME "yvonta-axon")
-set(CPACK_PACKAGE_VERSION "0.0.1")
-set(CPACK_PACKAGE_CONTACT "dirkjan@yvonta.com")
-include(CPack)

@@ -45,7 +45,7 @@ typedef struct
   long long usagecounter;
 } APP;
 
-APP *APP_CREATE(const char *apibase, const char *cortexbase, BOOL subtitles);
+APP *APP_CREATE(const char *apibase, const char *cortexbase, const char *cortexapikey, const char *sttlanguage, BOOL subtitles);
 void APP_DESTROY(APP *v);
 /* One received package from the websocket layer. */
 void APP_DATA(APP *v, WEBSOCKETSERVER *ws, WSSESSION *session, BUSPACKAGE *bp);

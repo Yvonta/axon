@@ -18,6 +18,19 @@ set.
   human speaker is transcribed once; clone text is synthesised once per
   utterance and voice, only when a human is in the hearing set at
   utterance start. Grok/ElevenLabs are not part of Axon.
+- **Cortex contract** (verified against the Cortex repo 2026-12-15):
+  every Cortex call carries the header `API-Key: <cortexapikey>`
+  (Cortex's `API_KEY` env var; no header when no key is configured).
+  STT streams over a WebSocket (`/v1/audio/transcriptions/stream`,
+  PCM chunks in, partial/final transcripts out); if the stream cannot
+  be opened, Axon falls back to Cortex's per-segment file endpoint
+  (`POST /v1/audio/transcriptions`, WAV upload). TTS is
+  `POST /api/v1/tts/stream` with form fields (`text`, `format=pcm`,
+  `sample_rate=16000`, the clone's voice sample as `voice_file` when
+  available) and returns raw PCM 16000 mono. The STT language is the
+  `sttlanguage` config key (empty = Whisper auto-detect), sent in the
+  stream's start message and as the segment request's `language`
+  field.
 - **Metering**: Axon reports its STT/TTS usage to the Yvonta API via
   `usagereport` (idempotent on `requestid`). Only actually delivered
   speech is counted.
@@ -59,7 +72,10 @@ Axon listens on port **8079** (key `port`). Without
 `certpath`/`keypath` it serves plain `ws://` and logs a
 development warning; use TLS in production (built-in or via a reverse
 proxy). Without `cortexbaseurl`, speech conversion is disabled
-and everything degrades to text.
+and everything degrades to text. Set `cortexapikey` to the same
+value as Cortex's `API_KEY` environment variable when Cortex has
+one configured; set `sttlanguage` (e.g. `nl`) to pin the STT
+language, or leave it empty for Whisper's auto-detection.
 
 ## Protocol
 
@@ -122,7 +138,18 @@ logged.
 
 ## Tests
 
-`tests/` contains a Python mock Cortex and a mock-client test suite
-(two-client hello/presence, movement caps, PCM room isolation, bye and
-abrupt disconnect, hostile payloads, speech path). See `BUILDLOG.md`
-for the recorded results.
+`tests/` contains a Python mock Cortex that enforces the real Cortex
+contract (API-Key auth, WAV-only STT, form-field TTS, the streaming
+WebSocket endpoint) and a mock-client test suite (two-client
+hello/presence, movement caps, PCM room isolation, bye and abrupt
+disconnect, hostile payloads, the streaming speech path, the no-key
+refusal and the per-segment fallback). The suite talks to a Yvonta
+API on 127.0.0.1:18080 — the real C API when it is already running
+there, otherwise `tests/fakeapi.py`, a stand-in with the same
+resolve/geometry shapes (the full stack needs MariaDB; the original
+17/17 was earned against the real API, see BUILDLOG.md). Run it with
+a Python that has `websockets`, `fastapi` and `uvicorn` installed:
+
+```sh
+python3 tests/test_axon.py build/axon
+```

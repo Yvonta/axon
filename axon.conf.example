@@ -20,6 +20,22 @@ apibaseurl=https://yvonta.net
 # conversion is attempted and clone text stays text.
 cortexbaseurl=
 
+# Cortex API key. Cortex requires the header
+# "API-Key: <key>" on every call (its API_KEY environment
+# variable); Axon sends this value on all Cortex calls,
+# including the streaming-STT WebSocket handshake, and never
+# logs it. Leave empty when Cortex has no key configured
+# (API_KEY unset/empty) - no header is sent then.
+cortexapikey=
+
+# Language told to Cortex speech-to-text, per stream (start
+# message) and per fallback segment request (language form
+# field). Use a Whisper language code such as nl or en.
+# Leave empty for Whisper's built-in language detection.
+# (Per-user language from the Yvonta API is a later step;
+# this is the server-wide default until then.)
+sttlanguage=
+
 # 1 = transcribe human speech even when no clone is in the
 # hearing set, so human clients get subtitles. Default 0.
 subtitles=0

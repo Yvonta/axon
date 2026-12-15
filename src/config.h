@@ -17,6 +17,8 @@ typedef struct {
     int port;
     char apibaseurl[512];
     char cortexbaseurl[512];
+    char cortexapikey[512];  /* Cortex "API-Key" header value; empty = send none */
+    char sttlanguage[16];    /* language told to Cortex STT; empty = Whisper auto-detect */
     int subtitles;           /* 1: transcribe for subtitles too */
     char certpath[512];
     char keypath[512];

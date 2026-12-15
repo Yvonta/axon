@@ -47,14 +47,30 @@ typedef struct
    (per speaker, before any mixing); TTS runs once per clone
    utterance and voice, never per listener. All HTTP runs on
    this module's worker thread; the main loop polls results,
-   so conversion never blocks a reality tick. No provider
-   keys or persona live here - endpoints only, in config. */
+   so conversion never blocks a reality tick. No persona lives
+   here; the only credential is Cortex's own API key, from
+   config, sent as the "API-Key" header Cortex requires and
+   never logged.
+   STT normally streams: Cortex's WebSocket endpoint
+   /v1/audio/transcriptions/stream (added to Cortex
+   2026-12-15) takes PCM chunks and answers with partial
+   transcripts while the human is still speaking, then a
+   final at the end of the utterance. If no stream can be
+   opened, the fallback is Cortex's original one-request-
+   per-file endpoint: the utterance is buffered whole and
+   transcribed once at its endstream (per-segment
+   transcript, no partials). */
 typedef struct
 {
   char cortexbase[512];
+  char cortexapikey[512];
+  char sttlanguage[16];
   BOOL enabled;
   pthread_t worker;
+  pthread_t sttworker;
   BOOL workerstop;
+  void *streams; /* SPEECHSTREAM[SPEECH_MAXSPEAKERS], speech.c-owned */
+  struct lws_context *streamcontext; /* client context for the STT streams */
   pthread_mutex_t mutex;
   pthread_cond_t cond;
   void *jobhead;
@@ -69,10 +85,21 @@ typedef struct
     int16_t *buffer;
     size_t samples;
     size_t cap;
-    size_t lastpartialsamples;
-    BOOL partialinflight;
     BOOL active;
     int utterance;
+    /* Streaming STT: audio waiting for the STT thread to
+       forward, plus the stream bookkeeping for the open
+       utterance. fallbackpcm holds the ended segment while
+       the stream owes us its final transcript. */
+    int16_t *queue;
+    size_t queuesamples;
+    size_t queuecap;
+    BOOL streamfailed;
+    BOOL endrequested;
+    int segmentsamples;
+    int streamgeneration;
+    int16_t *fallbackpcm;
+    int fallbacksamples;
   } speakers[SPEECH_MAXSPEAKERS];
 
   /* Per-clone TTS state. */
@@ -84,14 +111,22 @@ typedef struct
     BOOL active;
     long long ttschars;
     long long sttseconds;
+    /* Voice sample for Cortex voice cloning, fetched once
+       per voicesampleref by the worker and cached here. */
+    char voiceref[512];
+    unsigned char *voicebytes;
+    size_t voicelen;
+    BOOL voicetried;
   } clones[SPEECH_MAXCLONES];
 } SPEECH;
 
-SPEECH *SPEECH_CREATE(const char *cortexbase);
+SPEECH *SPEECH_CREATE(const char *cortexbase, const char *cortexapikey, const char *sttlanguage);
 void SPEECH_DESTROY(SPEECH *v);
 /* Human PCM arrived and conversion is needed: collect it for
-   this speaker's open utterance (partials are transcribed
-   while the human is still speaking). */
+   this speaker's open utterance and queue it for the
+   streaming STT thread, which forwards it to Cortex while
+   the human is still speaking. The same audio is buffered
+   whole as the fallback for the per-segment endpoint. */
 void SPEECH_PCMIN(SPEECH *v, WSSESSION *session, const int16_t *pcm, int samples);
 /* The human's endstream: close the utterance and transcribe
    the final text. */
