@@ -1,6 +1,6 @@
 #include "log.h"
 
-typedef struct 
+typedef struct
 {
 	FILE *file;
 	FILE *out;
@@ -13,13 +13,13 @@ typedef struct
 	int fieldsize;
 } LOG;
 
-LOG *LOG_GET() 
+LOG *LOG_GET()
 {
 	static LOG data;
 	return &data;
 }
 
-CRESULT LOG_MSG(const char *fmt, ...) 
+CRESULT LOG_MSG(const char *fmt, ...)
 {
     char *buffer = malloc(sizeof(char) * 2048);
 
@@ -33,19 +33,19 @@ CRESULT LOG_MSG(const char *fmt, ...)
     {
     	LINKEDLIST_INSERT(LOG_GET()->lines, (void*)buffer);
     }
-    
-    if(LOG_GET()->logfuncptr) 
+
+    if(LOG_GET()->logfuncptr)
     {
         (*LOG_GET()->logfuncptr)(buffer);
     }
 
     // Optioneel: schrijf nog steeds naar file
-    if(LOG_GET()->file) 
+    if(LOG_GET()->file)
     {
         fprintf(LOG_GET()->file, "%s\n", buffer);
         fflush(LOG_GET()->file);
     }
-    
+
     // free is not stored in mem
     if(!LOG_GET()->lines)
     {
@@ -55,7 +55,7 @@ CRESULT LOG_MSG(const char *fmt, ...)
     return CSUCCESS;
 }
 
-CRESULT LOG_POLL(char *out_buffer, int max_size) 
+CRESULT LOG_POLL(char *out_buffer, int max_size)
 {
     if(!LOG_GET()->lines)
     {
@@ -64,7 +64,7 @@ CRESULT LOG_POLL(char *out_buffer, int max_size)
 
 
     char *msg = (char *)LINKEDLIST_POPOLDEST(LOG_GET()->lines);
-    if (msg) 
+    if (msg)
     {
         strncpy(out_buffer, msg, max_size - 1);
         out_buffer[max_size - 1] = '\0';
@@ -78,17 +78,17 @@ CRESULT LOG_POLL(char *out_buffer, int max_size)
 CRESULT LOG_CREATE(BOOL write, BOOL mem, BOOL std, int (*logfuncptr)(char *)) {
     LOG_GET()->file = NULL;
     LOG_GET()->logfuncptr = NULL;
-    LOG_GET()->out = NULL;	
+    LOG_GET()->out = NULL;
     LOG_GET()->err = NULL;
     LOG_GET()->field = NULL;
     LOG_GET()->lines = NULL;
-    
+
     if(mem)
     {
     	LOG_GET()->lines = LINKEDLIST_CREATE();
-    } 	
+    }
 
-    if(logfuncptr) 
+    if(logfuncptr)
     {
        LOG_GET()->logfuncptr = logfuncptr;
     }
@@ -99,9 +99,9 @@ CRESULT LOG_CREATE(BOOL write, BOOL mem, BOOL std, int (*logfuncptr)(char *)) {
        LOG_GET()->err = freopen("stderr.txt", "a", stderr);
     }
 
-    if(write) 
+    if(write)
     {
-        if((LOG_GET()->file = fopen("log.txt", "a"))==NULL) 
+        if((LOG_GET()->file = fopen("log.txt", "a"))==NULL)
         {
             return CFAILED;
         }
@@ -112,7 +112,7 @@ CRESULT LOG_CREATE(BOOL write, BOOL mem, BOOL std, int (*logfuncptr)(char *)) {
     return CSUCCESS;
 }
 
-void LOG_DESTROY() 
+void LOG_DESTROY()
 {
     LOG_MSG("-= STOP =-");
 
@@ -122,21 +122,19 @@ void LOG_DESTROY()
       LINKEDLIST_DESTROY(LOG_GET()->lines);
       LOG_GET()->lines = NULL;
     }
-    
+
     if(LOG_GET()->file)
-    { 
+    {
  	fclose(LOG_GET()->file);
     }
-    
+
     if(LOG_GET()->out)
-    { 
+    {
 	fclose(LOG_GET()->out);
     }
-    
+
     if(LOG_GET()->err)
-    { 
+    {
         fclose(LOG_GET()->err);
     }
 }
-
-

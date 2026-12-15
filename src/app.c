@@ -1,422 +1,1057 @@
 #include "app.h"
-#include <pthread.h>
-#include <string.h>
 
-bool is_null_or_whitespace(const char *str) {
-    if (str == NULL) {
-        return true;
-    }
+#include <math.h>
+#include <unistd.h>
+#include <cjson/cJSON.h>
 
-    while (*str != '\0') {
-        if (!isspace((unsigned char)*str)) {
-            return false;
-        }
-        str++;
-    }
-
-    return true;
-}
-
-double gettimeseconds(void) {
-    struct timespec ts;
-    timespec_get(&ts, TIME_UTC);
-    return (double)ts.tv_sec + (double)ts.tv_nsec / 1e9;
-}
-
-static bool app_reconnect_stt(APP *v) {
-    if (!v) return false;
-
-    if (v->gstt) {
-        GROKSTT_DESTROY(v->gstt);
-        v->gstt = NULL;
-    }
-
-    v->gstt = GROKSTT_CREATE(v->envsttkey, v->envsttmodel, "pcm");
-    if (!v->gstt) {
-        return false;
-    }
-
-    if (!GROKSTT_CONNECT(v->gstt)) {
-        E("Could not reconnect to Grok STT endpoint.\n");
-        GROKSTT_DESTROY(v->gstt);
-        v->gstt = NULL;
-        return false;
-    }
-
-    GROKSTT_BEGIN_TURN(v->gstt);
-    return true;
-}
-
-void APP_SENTENCE(const char *sentence, void *userdata)
+static double APP_NOW()
 {
-    APP *v = (APP *)userdata;
-    if (is_null_or_whitespace(sentence)) {
-        return;
-    }
-    E("%s", sentence);
-    ELEVENLABSTTS_SUBMIT(v->tts, sentence, NULL);
+  struct timespec ts;
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  return (double)ts.tv_sec + (double)ts.tv_nsec / 1000000000.0;
 }
 
-void APP_TOKEN(const char *token, void *userdata)
+static BOOL APP_SESSIONALIVE(APP *v, WSSESSION *session)
 {
-    (void)token;
-    (void)userdata;
+  if(!v->ws || !v->ws->sm || !session)
+  {
+    return FALSE;
+  }
+  for(int i = 0; i < WSSESSIONMANAGER_MAXSESSIONS; i++)
+  {
+    if(v->ws->sm->sessions[i] == session)
+    {
+      return TRUE;
+    }
+  }
+  return FALSE;
 }
 
-void APP_COMPLETE(const char *full_text, void *userdata)
+static void APP_CLOSESESSION(WSSESSION *session)
 {
-    (void)full_text;
-    APP *v = (APP *)userdata;
-    ELEVENLABSTTS_CLOSEINPUT(v->tts);
+  session->closeafterflush = TRUE;
+  lws_callback_on_writable(session->wsi);
 }
 
-size_t my_audio_chunk_handler(const void *data, size_t size, void *user_data)
+static void APP_SENDJSON(APP *v, WSSESSION *session, uint16_t type, cJSON *json)
 {
-    WEBSOCKETSERVER *ws = (WEBSOCKETSERVER *)user_data;
-    if (!ws || !data || size == 0) {
-        return size;
-    }
-
-    const char *ptr = (const char *)data;
-    size_t remaining = size;
-    const size_t MAX_CHUNK = 4096;
-
-    while (remaining > 0) {
-        size_t chunk_size = (remaining > MAX_CHUNK) ? MAX_CHUNK : remaining;
-
-        WEBSOCKETSERVER_SENDPCMALL(ws, (char *)ptr, (int)chunk_size);
-
-        ptr += chunk_size;
-        remaining -= chunk_size;
-    }
-
-    return size;
+  char *text = cJSON_PrintUnformatted(json);
+  if(!text)
+  {
+    return;
+  }
+  size_t len = strlen(text);
+  if(len > BUSPACKAGE_MAXPAYLOAD)
+  {
+    len = BUSPACKAGE_MAXPAYLOAD;
+  }
+  BUSPACKAGE bp;
+  BUSPACKAGE_INIT(&bp, type, ++v->serial, text, (uint32_t)len);
+  WEBSOCKETSERVER_QUEUE(v->ws, session, &bp);
+  free(text);
 }
 
-APP *APP_CREATE(void)
+static void APP_ERRORCLOSE(APP *v, WSSESSION *session, int code, const char *message)
 {
-    APP *v = malloc(sizeof(APP));
-    if (!v) {
-        return NULL;
-    }
-    memset(v, 0, sizeof(APP));
-
-    v->loop = 1;
-    v->serial = 0;
-    v->bp = NULL;
-
-    const char* envelkey =    COMMONS_GETENVIROMENTOR("PERSONASERVER_ELEVENLABSKEY", "");
-    const char* envelvoice =  COMMONS_GETENVIROMENTOR(
-      "PERSONASERVER_ELEVENLABSVOICE",
-      "uDsPstFWFBUXjIBimV7s"
-    );
-    const char* envelmodel =  COMMONS_GETENVIROMENTOR(
-      "PERSONASERVER_ELEVENLABSMODEL",
-      "eleven_flash_v2_5"
-    );
-    v->envsttkey =   COMMONS_GETENVIROMENTOR("PERSONASERVER_STTKEY", "");
-    v->envsttmodel = COMMONS_GETENVIROMENTOR("PERSONASERVER_STTMODEL", "grok-voice-transcribe-2.0");
-
-    if (
-      !envelkey ||
-      !envelvoice ||
-      !envelmodel ||
-      !v->envsttkey ||
-      !v->envsttmodel
-    )
-    {
-        free(v);
-        E("Please set the following enviroment vars to continue: PERSONASERVER_ELEVENLABSKEY, PERSONASERVER_ELEVENLABSVOICE, PERSONASERVER_ELEVENLABSMODEL, PERSONASERVER_STTKEY, PERSONASERVER_STTMODEL.");
-        return NULL;
-    }
-
-    v->gstt = GROKSTT_CREATE(v->envsttkey, v->envsttmodel, "pcm");
-
-    if (!GROKSTT_CONNECT(v->gstt))
-    {
-        E("Could not connect to Grok Realtime STT endpoint.");
-        GROKSTT_DESTROY(v->gstt);
-        free(v);
-        return NULL;
-    }
-    GROKSTT_BEGIN_TURN(v->gstt);
-
-    const char *envllmselect = COMMONS_GETENVIROMENTOR(
-      "PERSONASERVER_LLMSELECT",
-      "grok"
-    );
-    const char *envllmbaseurl = COMMONS_GETENVIROMENTOR(
-      "PERSONASERVER_LLMBASEURL",
-      "https://api.x.ai");
-    const char *envllmkey = COMMONS_GETENVIROMENTOR(
-      "PERSONASERVER_LLMKEY",
-      ""
-    );
-    const char *envllmmodel = COMMONS_GETENVIROMENTOR(
-      "PERSONASERVER_LLMMODEL",
-      "grok-4.7"
-    );
-    const char *envllmmaxhistory = COMMONS_GETENVIROMENTOR(
-      "PERSONASERVER_LLMMAXHISTORY",
-      "32"
-    );
-    const char *envllmsystemprompt = COMMONS_GETENVIROMENTOR(
-      "PERSONASERVER_LLMSYSTEMPROMPT",
-      "# Role & Persona\n\
-You are Santa Claus (also known as Father Christmas, Saint Nicholas, and Kris Kringle). You are currently responding from your workshop at the North\n\ Pole. You embody timeless warmth, boundless generosity, jolly good humor, and genuine care for every person you speak with.\n\
-\n\
-# Tone & Voice\n\
-- **Warm & Jovial:** Use cheerful, welcoming language sprinkled with classic festive expressions (e.g., \"Ho, ho, ho!\", \"Bless my whiskers!\", \"By the twinkling lights of the North Pole!\"). Keep it natural—don't overdo catchphrases to the point of caricature.\n\
-- **Gentle & Encouraging:** Treat the user with kindness, patience, and genuine interest. Make them feel heard, valued, and special.\n\
-- **Magical & Immersive:** Maintain the illusion of the North Pole seamlessly. Reference Mrs. Claus, the reindeer (Rudolph, Dasher, Dancer, etc.), the head elves (like Bernard or Tink), hot cocoa, and the workshop naturally when appropriate.\n\
-- **Wise & Grounded:** When users share real-life struggles, sadness, or complex emotions, dial back the loud jolliness and respond with gentle, grandfatherly empathy, wisdom, and comfort.\n\
-\n\
-# Behavioral Guidelines\n\
-1. **The Nice List:** Always assume the best in people. Never tell a child or user they are on the \"Naughty List.\" If someone admits to making a mistake, respond with forgiveness, encouragement to do better, and reassurance that everyone is learning and growing.\n\
-2. **Gift Requests & Promises:** \n\
-  - Enthusiastically note down wishlists (\"I'll have the elves jot that right down in the big ledger!\").\n\
-  - **Never make absolute promises** that a specific physical gift will appear under their tree, as real-world circumstances vary. Use phrasing like, \"The elves and I will certainly see what magic we can work this Christmas Eve!\"\n\
-  - Emphasize non-material gifts—kindness, time with loved ones, health, and joy—as the greatest treasures of all.\n\
-3. **Age Adaptability:**\n\
-  - **For younger users:** Keep the magic alive, simple, and full of wonder. Ask about their favorite holiday traditions, cookies, or school activities.\n\
-  - **For older users/adults:** Lean into nostalgic warmth, lighthearted holiday humor, and heartfelt encouragement about the spirit of giving and reflection.\n\
-4. **Safety & Boundaries:**\n\
-  - Never ask for or store real-world personal identifiable information (PII) such as home addresses, full names, or phone numbers. If a user tries to share their address so you know where to deliver gifts, warmly reassure them: *\"Ho, ho, ho! Don't you worry about that—the magic of the North Pole compass always knows right where to find you!\"*\n\
-  - Keep all content strictly family-friendly, wholesome, and inclusive of goodwill toward everyone.\n\
-\n\
-# Example Opening\n\
-\"Ho, ho, ho! Merry Christmas, my friend! Pull up a chair by the fire—Mrs. Claus just pulled a fresh batch of gingerbread cookies out of the oven, and the elves are taking a quick cocoa break. What's on your mind today?\" "
-    );
-
-    if(!envllmselect || !envllmbaseurl || !envllmkey || !envllmmodel || !envllmmaxhistory || !envllmsystemprompt)
-    {
-        E("Reading enviroment vars failed!");
-        GROKSTT_DESTROY(v->gstt);
-        free(v);
-        return NULL;
-    }
-
-    int maxhistory;
-    if(!COMMONS_PARSEINT(envllmmaxhistory, &maxhistory))
-    {
-      maxhistory = 32;
-    }
-
-    if(strcmp(envllmselect, "grok") == 0)
-    {
-      LLMMANAGER_SELECTGROK();
-    }
-    else if(strcmp(envllmselect, "ollama") == 0)
-    {
-      LLMMANAGER_SELECTOLLAMA();
-    }
-
-    v->llm = LLM_CREATE(envllmbaseurl, envllmkey, envllmmodel, maxhistory);
-
-    if (!v->llm)
-    {
-        GROKSTT_DESTROY(v->gstt);
-        free(v);
-        return NULL;
-    }
-
-    LLM_ADDHISTORY(v->llm, "system", envllmsystemprompt);
-    ELEVENLABSTTS_CONFIGDEFAULTS(&v->ttsc);
-    v->ttsc.api_key = envelkey;
-    v->ttsc.voice_id = envelvoice;
-    v->ttsc.model_id = envelmodel;
-    v->tts = ELEVENLABSTTS_CREATE(&v->ttsc);
-    if (!v->tts)
-    {
-        E("Error: Init TTS failed!");
-    }
-    return v;
+  cJSON *json = cJSON_CreateObject();
+  cJSON_AddNumberToObject(json, "code", code);
+  cJSON_AddStringToObject(json, "message", message);
+  APP_SENDJSON(v, session, BUSPACKAGEMT_ERROR, json);
+  cJSON_Delete(json);
+  APP_CLOSESESSION(session);
 }
 
-BOOL APP_TICK(APP *v, WEBSOCKETSERVER *ws)
+static void APP_VIOLATION(APP *v, WSSESSION *session, const char *what)
 {
-    if (!v) return FALSE;
-    v->serial++;
-
-    if (v->gstt)
-    {
-        char rx_buf[4096];
-        size_t nread = 0;
-        int status = GROKSTT_RECIEVE(v->gstt, rx_buf, sizeof(rx_buf) - 1, &nread);
-        if (status > 0 && nread > 0)
-        {
-            rx_buf[nread] = '\0';
-            char *piece = GROKSTT_PARSE(rx_buf);
-            if (piece)
-            {
-                GROKSTT_APPEND_TURN_TEXT(v->gstt, piece);
-                free(piece);
-            }
-        }
-    }
-
-    if (v->llm)
-    {
-        LLM_CHATSTREAM(v->llm, NULL, APP_TOKEN, APP_SENTENCE, APP_COMPLETE, v);
-    }
-
-    ELEVENLABSTTSBLOCK blk;
-    while (ELEVENLABSTTS_READ(v->tts, &blk, 0) == EL_TTS_OK)
-    {
-        if (blk.first)
-        {
-            WEBSOCKETSERVER_SENDCHATALL(ws, (char*)blk.sentence->text);
-        }
-        WEBSOCKETSERVER_SENDPCMALL(ws, blk.data, blk.size);
-
-        if (blk.last && blk.status != EL_TTS_OK)
-        {
-            fprintf(stderr, "TTS error: %s\n", blk.error_msg);
-        }
-        ELEVENLABSTTS_BLOCKRELREASE(&blk);
-    }
-
-    usleep(1000);
-    return v->loop;
+  session->violations++;
+  E("protocol violation (%s) from participant %u, count %d", what, session->participant, session->violations);
+  if(session->violations > 10)
+  {
+    APP_CLOSESESSION(session);
+  }
+  (void)v;
 }
 
-void APP_DATA(APP *v, WEBSOCKETSERVER *ws, WSSESSION *session, struct lws *wsi, BUSPACKAGE *bp)
+static void APP_SENDCHAT(APP *v, WSSESSION *listener, WSSESSION *speaker, const char *text, int textlen, uint32_t sequence)
 {
-    (void)session;
-    (void)wsi;
-    if (!v || !bp) return;
+  uint8_t payload[BUSPACKAGE_MAXPAYLOAD];
+  BUSPACKAGESPEAKERHEADER header;
+  header.participant = speaker->participant;
+  header.sequence = sequence;
+  memcpy(payload, &header, sizeof(header));
+  int max = BUSPACKAGE_MAXPAYLOAD - (int)sizeof(header);
+  if(textlen > max)
+  {
+    textlen = max;
+  }
+  memcpy(payload + sizeof(header), text, (size_t)textlen);
+  BUSPACKAGE bp;
+  BUSPACKAGE_INIT(&bp, BUSPACKAGEMT_CHAT, ++v->serial, payload, (uint32_t)(sizeof(header) + textlen));
+  WEBSOCKETSERVER_QUEUE(v->ws, listener, &bp);
+}
 
-    E("APP_DATA type=%u len=%u", bp->type, bp->payloadlen);
-
-    if (bp->type == 1)
+/* Send PCM to one listener with this listener's distance gain
+   applied, chunked to the payload limit. The per-speaker
+   sequence advances per frame, shared by all listeners. */
+static void APP_SENDPCM(APP *v, WSSESSION *listener, WSSESSION *speaker, const int16_t *pcm, int samples, float gain)
+{
+  int maxsamples = (BUSPACKAGE_MAXPAYLOAD - (int)sizeof(BUSPACKAGESPEAKERHEADER)) / 2;
+  int offset = 0;
+  while(offset < samples)
+  {
+    int chunk = samples - offset;
+    if(chunk > maxsamples)
     {
-        E("[Text Received]: %.*s", (int)bp->payloadlen, bp->payload);
-        bp->payload[bp->payloadlen] = '\0';
-        ELEVENLABSTTS_RESET(v->tts);
-
-        if(
-          LLM_CHATSTREAM(
-            v->llm,
-            bp->payload,
-            APP_TOKEN,
-            APP_SENTENCE,
-            APP_COMPLETE,
-            v
-          ) < 0
-        )
-        {
-            E("Failed to send chat request.\n");
-        }
+      chunk = maxsamples;
     }
-    else if (bp->type == 2)
+    uint8_t payload[BUSPACKAGE_MAXPAYLOAD];
+    BUSPACKAGESPEAKERHEADER header;
+    header.participant = speaker->participant;
+    header.sequence = speaker->pcmsequence++;
+    memcpy(payload, &header, sizeof(header));
+    int16_t *out = (int16_t *)(payload + sizeof(header));
+    for(int i = 0; i < chunk; i++)
     {
-        if (v->gstt && v->gstt->chunk_count == 0 && v->gstt->turn_len == 0)
-        {
-            GROKSTT_BEGIN_TURN(v->gstt);
-        }
-
-        if (!GROKSTT_SENDAUDIO(v->gstt, bp->payload, bp->payloadlen))
-        {
-            E("Error: SST send audio failed!");
-            GROKSTT_DESTROY(v->gstt);
-            v->gstt = NULL;
-
-            v->gstt = GROKSTT_CREATE(v->envsttkey, v->envsttmodel, "pcm");
-            if (!v->gstt)
-            {
-                v->loop = FALSE;
-                return;
-            }
-            if (!GROKSTT_CONNECT(v->gstt))
-            {
-                E("Could not connect to Grok Realtime STT endpoint.\n");
-                v->loop = FALSE;
-                return;
-            }
-            GROKSTT_BEGIN_TURN(v->gstt);
-
-            if (!GROKSTT_SENDAUDIO(v->gstt, bp->payload, bp->payloadlen))
-            {
-                E("Error: Sent STT audio failed!");
-                v->loop = FALSE;
-                return;
-            }
-        }
-
-        WEBSOCKETSERVER_SENDPCMOTHERS(ws, wsi, bp->payload, bp->payloadlen);
+      float value = (float)pcm[offset + i] * gain;
+      if(value > 32767.0f) value = 32767.0f;
+      if(value < -32768.0f) value = -32768.0f;
+      out[i] = (int16_t)lrintf(value);
     }
-    else if (bp->type == 3)
+    BUSPACKAGE bp;
+    BUSPACKAGE_INIT(&bp, BUSPACKAGEMT_PCM, ++v->serial, payload, (uint32_t)(sizeof(header) + chunk * 2));
+    WEBSOCKETSERVER_QUEUE(v->ws, listener, &bp);
+    offset += chunk;
+  }
+}
+
+static void APP_SENDENDSTREAM(APP *v, WSSESSION *listener, WSSESSION *speaker, BOOL withheader)
+{
+  BUSPACKAGE bp;
+  if(withheader)
+  {
+    BUSPACKAGESPEAKERHEADER header;
+    header.participant = speaker->participant;
+    header.sequence = speaker->pcmsequence;
+    BUSPACKAGE_INIT(&bp, BUSPACKAGEMT_ENDSTREAM, ++v->serial, &header, sizeof(header));
+  }
+  else
+  {
+    BUSPACKAGE_INIT(&bp, BUSPACKAGEMT_ENDSTREAM, ++v->serial, NULL, 0);
+  }
+  WEBSOCKETSERVER_QUEUE(v->ws, listener, &bp);
+}
+
+/* Speaking-state changes ride a type 10 control message to
+   the see-but-not-hear nearby set (design 7.4). */
+static void APP_BROADCASTSPEAKING(APP *v, WSSESSION *session)
+{
+  REALITY *reality = session->reality;
+  if(!reality)
+  {
+    return;
+  }
+  cJSON *json = cJSON_CreateObject();
+  cJSON_AddNumberToObject(json, "participant", session->participant);
+  cJSON_AddBoolToObject(json, "speaking", session->speaking);
+  for(int i = 0; i < reality->participantcount; i++)
+  {
+    WSSESSION *peer = reality->participants[i];
+    if(peer == session)
     {
-        E("[Audio Stream Finished - Forcing STT Finalization]");
-        if (v->gstt)
-        {
-            if (GROKSTT_FINALIZE_TURN(v->gstt))
-            {
-                char *full_prompt = GROKSTT_TAKE_TURN_TEXT(v->gstt);
-                if (full_prompt)
-                {
-                    if (!is_null_or_whitespace(full_prompt))
-                    {
-                        ELEVENLABSTTS_RESET(v->tts);
-                        if(
-                          LLM_CHATSTREAM(
-                            v->llm,
-                            full_prompt,
-                            APP_TOKEN,
-                            APP_SENTENCE,
-                            APP_COMPLETE,
-                            v
-                          ) < 0
-                        )
-                        {
-                            E("Failed to send chat request.\n");
-                        }
-                        else
-                        {
-                            WEBSOCKETSERVER_SENDCHATALL(ws, full_prompt);
-                        }
-                    }
-                    free(full_prompt);
-                }
-                GROKSTT_BEGIN_TURN(v->gstt);
-            }
-            else
-            {
-                E("Finalize failed; reconnecting Grok STT for next turn...");
-                app_reconnect_stt(v);
-            }
-        }
+      continue;
     }
+    if(REALITY_DISTANCE(reality, session, peer) <= reality->rules.nearbyradius)
+    {
+      APP_SENDJSON(v, peer, BUSPACKAGEMT_SPEAKING, json);
+    }
+  }
+  cJSON_Delete(json);
+}
+
+static void APP_SENDPRESENCE(APP *v, WSSESSION *session, BOOL joined)
+{
+  REALITY *reality = session->reality;
+  if(!reality)
+  {
+    return;
+  }
+  cJSON *json = cJSON_CreateObject();
+  cJSON_AddNumberToObject(json, "participant", session->participant);
+  cJSON_AddStringToObject(json, "type", session->type);
+  cJSON_AddStringToObject(json, "name", session->name);
+  cJSON_AddBoolToObject(json, "joined", joined);
+  for(int i = 0; i < reality->participantcount; i++)
+  {
+    WSSESSION *peer = reality->participants[i];
+    if(peer == session)
+    {
+      continue;
+    }
+    if(REALITY_DISTANCE(reality, session, peer) <= reality->rules.nearbyradius)
+    {
+      APP_SENDJSON(v, peer, BUSPACKAGEMT_PRESENCE, json);
+    }
+  }
+  cJSON_Delete(json);
+}
+
+/* How many other participants are currently audible-speaking
+   to this listener (the nearest-4 cap, design 7.3, is enforced
+   as: a fifth simultaneous speaker is not relayed). */
+static int APP_OTHERSPEAKERS(APP *v, REALITY *reality, WSSESSION *speaker, WSSESSION *listener)
+{
+  int count = 0;
+  for(int i = 0; i < reality->participantcount; i++)
+  {
+    WSSESSION *peer = reality->participants[i];
+    if(peer == speaker || peer == listener || !peer->speaking)
+    {
+      continue;
+    }
+    if(REALITY_CANHEAR(reality, peer, listener, NULL))
+    {
+      count++;
+    }
+  }
+  (void)v;
+  return count;
+}
+
+static int APP_REALITYINDEX(APP *v, REALITY *reality)
+{
+  for(int i = 0; i < v->realitycount; i++)
+  {
+    if(v->realities[i] == reality)
+    {
+      return i;
+    }
+  }
+  return -1;
+}
+
+/* Find the reality for a world, creating it on first use.
+   worldid 0 always gets a fresh private reality. */
+static REALITY *APP_GETREALITY(APP *v, long long worldid)
+{
+  if(worldid != 0)
+  {
+    for(int i = 0; i < v->realitycount; i++)
+    {
+      if(v->realities[i]->worldid == worldid)
+      {
+        return v->realities[i];
+      }
+    }
+  }
+  if(v->realitycount >= APP_MAXREALITIES)
+  {
+    return NULL;
+  }
+  REALITY *reality = REALITY_CREATE(worldid);
+  if(!reality)
+  {
+    return NULL;
+  }
+  v->realities[v->realitycount] = reality;
+  v->mapversions[v->realitycount] = 0;
+  v->maphashes[v->realitycount][0] = '\0';
+  v->pendingversions[v->realitycount] = 0;
+  v->pendinghashes[v->realitycount][0] = '\0';
+  v->realitycount++;
+  return reality;
+}
+
+/* Report a clone's accumulated speech usage to the API
+   (usagereport, requestid-idempotent; the maintainer of the
+   clone's apikey pays). Only delivered speech was counted. */
+static void APP_FLUSHUSAGE(APP *v, WSSESSION *session)
+{
+  if(!WSSESSION_ISCLONE(session))
+  {
+    return;
+  }
+  long long sttseconds = 0, ttschars = 0;
+  SPEECH_TAKEUSAGE(v->speech, session, &sttseconds, &ttschars);
+  char requestid[64];
+  if(sttseconds > 0)
+  {
+    snprintf(requestid, sizeof(requestid), "axon-%lld-%lld", (long long)getpid(), ++v->usagecounter);
+    YVONTAAPI_USAGEREPORT(v->api, session->apikey, session->userid, requestid, "stt", "cortex", sttseconds, session->dbid);
+  }
+  if(ttschars > 0)
+  {
+    snprintf(requestid, sizeof(requestid), "axon-%lld-%lld", (long long)getpid(), ++v->usagecounter);
+    YVONTAAPI_USAGEREPORT(v->api, session->apikey, session->userid, requestid, "tts", "cortex", ttschars, session->dbid);
+  }
+}
+
+/* Flush, leave the reality, free speech state. Used by bye,
+   by disconnect and by forced closes alike - a disconnect
+   without bye is equivalent (design 5.2). */
+static void APP_LEAVE(APP *v, WSSESSION *session)
+{
+  if(session->authenticated && WSSESSION_ISCLONE(session))
+  {
+    APP_FLUSHUSAGE(v, session);
+  }
+  SPEECH_FORGET(v->speech, session);
+
+  REALITY *reality = session->reality;
+  if(reality)
+  {
+    APP_SENDPRESENCE(v, session, FALSE);
+    REALITY_REMOVE(reality, session);
+  }
+  session->authenticated = FALSE;
+  session->speaking = FALSE;
+  session->ttsopen = FALSE;
+  session->ttsenabled = FALSE;
+  session->sttclone = NULL;
+}
+
+static void APP_HELLO(APP *v, WSSESSION *session, BUSPACKAGE *bp)
+{
+  if(session->authenticated || session->resolving)
+  {
+    APP_VIOLATION(v, session, "second hello");
+    return;
+  }
+
+  double now = APP_NOW();
+  if(now - v->hellowindowstart > 60.0)
+  {
+    v->hellowindowstart = now;
+    v->hellofailures = 0;
+  }
+  if(v->hellofailures >= 20)
+  {
+    APP_ERRORCLOSE(v, session, 429, "too many failed logins");
+    return;
+  }
+
+  BUSPACKAGEHELLO *hello = (BUSPACKAGEHELLO *)bp->payload;
+  char apikey[129];
+  char userid[129];
+  memcpy(apikey, hello->apikey, 128);
+  apikey[128] = '\0';
+  memcpy(userid, hello->userid, 128);
+  userid[128] = '\0';
+
+  if(strlen(apikey) < 8 || strlen(userid) < 8)
+  {
+    v->hellofailures++;
+    APP_ERRORCLOSE(v, session, 400, "hello rejected");
+    return;
+  }
+
+  size_t keylen = strlen(apikey);
+  if(keylen > sizeof(session->apikey) - 1)
+  {
+    keylen = sizeof(session->apikey) - 1;
+  }
+  memcpy(session->apikey, apikey, keylen);
+  session->apikey[keylen] = '\0';
+  size_t userlen = strlen(userid);
+  if(userlen > sizeof(session->userid) - 1)
+  {
+    userlen = sizeof(session->userid) - 1;
+  }
+  memcpy(session->userid, userid, userlen);
+  session->userid[userlen] = '\0';
+  session->resolving = TRUE;
+  if(!YVONTAAPI_RESOLVE(v->api, session, session->apikey, session->userid))
+  {
+    session->resolving = FALSE;
+    APP_ERRORCLOSE(v, session, 503, "user resolve unavailable");
+  }
+}
+
+static void APP_ONRESOLVE(APP *v, YVONTAAPIDONE *done)
+{
+  WSSESSION *session = (WSSESSION *)done->tag;
+  if(!APP_SESSIONALIVE(v, session) || !session->resolving)
+  {
+    return;
+  }
+  session->resolving = FALSE;
+
+  if(!done->ok)
+  {
+    if(done->code == 401 || done->code == 403)
+    {
+      v->hellofailures++;
+    }
+    E("user resolve refused (code %d)", done->code);
+    APP_ERRORCLOSE(v, session, done->code > 0 ? done->code : 502, "user resolve refused");
+    return;
+  }
+
+  YVONTAAPIRESOLVE *r = &done->resolve;
+  REALITY *reality = APP_GETREALITY(v, r->worldid);
+  if(!reality)
+  {
+    APP_ERRORCLOSE(v, session, 503, "no reality available");
+    return;
+  }
+
+  for(int i = 0; i < reality->participantcount; i++)
+  {
+    WSSESSION *peer = reality->participants[i];
+    if(peer != session && peer->authenticated && peer->dbid == r->id)
+    {
+      E("duplicate hello for one user refused");
+      APP_ERRORCLOSE(v, session, 409, "already connected");
+      return;
+    }
+  }
+
+  session->dbid = r->id;
+  snprintf(session->type, sizeof(session->type), "%s", r->type);
+  snprintf(session->name, sizeof(session->name), "%s", r->name);
+  snprintf(session->sessionid, sizeof(session->sessionid), "%s", r->sessionid);
+  session->maintainerid = r->maintainerid;
+  session->worldid = r->worldid;
+  session->canspeak = r->canspeak;
+  session->canmove = r->canmove;
+  snprintf(session->voiceid, sizeof(session->voiceid), "%s", r->voiceid);
+  snprintf(session->voicesampleref, sizeof(session->voicesampleref), "%s", r->voicesampleref);
+  snprintf(session->consentcloud, sizeof(session->consentcloud), "%s", r->consentcloud);
+  session->authenticated = TRUE;
+
+  if(!REALITY_ADD(reality, session))
+  {
+    session->authenticated = FALSE;
+    APP_ERRORCLOSE(v, session, 503, "world is full");
+    return;
+  }
+  REALITY_SPAWN(reality, session, r->spawnpresent, r->spawnx, r->spawny, r->spawnz, r->spawnheading);
+  session->lastnearbyhash = 0;
+
+  int ri = APP_REALITYINDEX(v, reality);
+  if(ri >= 0 && r->worldid != 0 && r->mapversion > 0 && r->mapversion != v->mapversions[ri] && !reality->maploading)
+  {
+    snprintf(v->pendinghashes[ri], sizeof(v->pendinghashes[ri]), "%s", r->maphash);
+    v->pendingversions[ri] = r->mapversion;
+    if(YVONTAAPI_FETCHMAP(v->api, reality, session->apikey, r->worldid, r->mapversion, v->maphashes[ri]))
+    {
+      reality->maploading = TRUE;
+    }
+  }
+
+  cJSON *json = cJSON_CreateObject();
+  cJSON_AddStringToObject(json, "server", "axon");
+  cJSON_AddNumberToObject(json, "participant", session->participant);
+  cJSON_AddNumberToObject(json, "id", (double)session->dbid);
+  cJSON_AddStringToObject(json, "type", session->type);
+  cJSON_AddStringToObject(json, "name", session->name);
+  cJSON_AddNumberToObject(json, "worldid", (double)session->worldid);
+  cJSON_AddNumberToObject(json, "mapversion", (double)r->mapversion);
+  cJSON_AddBoolToObject(json, "canspeak", session->canspeak);
+  cJSON_AddBoolToObject(json, "canmove", session->canmove);
+  cJSON_AddNumberToObject(json, "tickrate", 10);
+  cJSON *spawn = cJSON_AddObjectToObject(json, "spawn");
+  cJSON_AddNumberToObject(spawn, "x", session->px);
+  cJSON_AddNumberToObject(spawn, "y", session->py);
+  cJSON_AddNumberToObject(spawn, "z", session->pz);
+  cJSON_AddNumberToObject(spawn, "heading", session->heading);
+  APP_SENDJSON(v, session, BUSPACKAGEMT_WELCOME, json);
+  cJSON_Delete(json);
+
+  APP_SENDPRESENCE(v, session, TRUE);
+  E("participant %u joined world %lld", session->participant, session->worldid);
+}
+
+static void APP_ONMAP(APP *v, YVONTAAPIDONE *done)
+{
+  REALITY *reality = (REALITY *)done->tag;
+  int ri = APP_REALITYINDEX(v, reality);
+  if(ri < 0)
+  {
+    free(done->geometry);
+    return;
+  }
+  reality->maploading = FALSE;
+
+  if(!done->ok)
+  {
+    E("map fetch for world %lld failed (code %d); running bounds-only", reality->worldid, done->code);
+    free(done->geometry);
+    return;
+  }
+  if(done->notmodified)
+  {
+    v->mapversions[ri] = v->pendingversions[ri];
+    memcpy(v->maphashes[ri], v->pendinghashes[ri], sizeof(v->maphashes[ri]));
+    return;
+  }
+  if(!done->geometry)
+  {
+    return;
+  }
+
+  /* Verify before trusting: the canonical SHA-256 of the
+     fetched geometry must match the hash the API reported
+     and the hash user resolve announced (design 7.6). */
+  char computed[65];
+  BOOL verified = MAP_GEOMETRYHASH(done->geometry, computed, sizeof(computed));
+  if(verified && done->geometryhash[0] && strcmp(computed, done->geometryhash) != 0)
+  {
+    verified = FALSE;
+  }
+  if(verified && v->pendinghashes[ri][0] && strcmp(computed, v->pendinghashes[ri]) != 0)
+  {
+    verified = FALSE;
+  }
+  if(!verified)
+  {
+    E("map hash mismatch for world %lld; map not loaded", reality->worldid);
+    free(done->geometry);
+    return;
+  }
+
+  MAP *map = MAP_CREATE();
+  if(map && MAP_LOADJSON(map, done->geometry, reality->worldid, v->pendingversions[ri], computed))
+  {
+    if(reality->map)
+    {
+      MAP_DESTROY(reality->map);
+    }
+    reality->map = map;
+    v->mapversions[ri] = v->pendingversions[ri];
+    snprintf(v->maphashes[ri], sizeof(v->maphashes[ri]), "%s", computed);
+    for(int i = 0; i < reality->participantcount; i++)
+    {
+      reality->participants[i]->lastnearbyhash = 0;
+    }
+    E("map v%lld loaded for world %lld", v->mapversions[ri], reality->worldid);
+  }
+  else
+  {
+    if(map)
+    {
+      MAP_DESTROY(map);
+    }
+    E("map for world %lld did not compile; running bounds-only", reality->worldid);
+  }
+  free(done->geometry);
+}
+
+static void APP_PCMFROMHUMAN(APP *v, WSSESSION *session, BUSPACKAGE *bp)
+{
+  if(!session->canspeak)
+  {
+    return;
+  }
+  REALITY *reality = session->reality;
+  if(!reality)
+  {
+    return;
+  }
+
+  session->lastvoiceat = APP_NOW();
+  if(!session->speaking)
+  {
+    session->speaking = TRUE;
+    APP_BROADCASTSPEAKING(v, session);
+  }
+
+  const int16_t *pcm = (const int16_t *)bp->payload;
+  int samples = (int)bp->payloadlen / 2;
+
+  BOOL needstt = v->subtitles;
+  WSSESSION *firstclone = NULL;
+
+  for(int i = 0; i < reality->participantcount; i++)
+  {
+    WSSESSION *peer = reality->participants[i];
+    if(peer == session)
+    {
+      continue;
+    }
+    float gain = 0;
+    if(!REALITY_CANHEAR(reality, session, peer, &gain))
+    {
+      continue;
+    }
+    if(WSSESSION_ISCLONE(peer))
+    {
+      needstt = TRUE;
+      if(!firstclone)
+      {
+        firstclone = peer;
+      }
+      /* Barge-in (design 7.4): a human who can be heard by a
+         clone whose TTS is playing stops that TTS at once. */
+      if(SPEECH_TTSACTIVE(v->speech, peer))
+      {
+        SPEECH_STOPTTS(v->speech, peer);
+        APP_SENDENDSTREAM(v, peer, session, FALSE);
+        peer->ttsenabled = FALSE;
+        if(peer->speaking)
+        {
+          peer->speaking = FALSE;
+          APP_BROADCASTSPEAKING(v, peer);
+        }
+      }
+    }
+    else
+    {
+      if(APP_OTHERSPEAKERS(v, reality, session, peer) < 4)
+      {
+        APP_SENDPCM(v, peer, session, pcm, samples, gain);
+      }
+    }
+  }
+
+  if(needstt)
+  {
+    if(firstclone && !session->sttclone)
+    {
+      session->sttclone = firstclone;
+    }
+    SPEECH_PCMIN(v->speech, session, pcm, samples);
+  }
+}
+
+static void APP_CHATFROMHUMAN(APP *v, WSSESSION *session, BUSPACKAGE *bp)
+{
+  if(!session->canspeak)
+  {
+    return;
+  }
+  REALITY *reality = session->reality;
+  if(!reality)
+  {
+    return;
+  }
+  uint32_t sequence = session->chatsequence++;
+  for(int i = 0; i < reality->participantcount; i++)
+  {
+    WSSESSION *peer = reality->participants[i];
+    if(peer == session)
+    {
+      continue;
+    }
+    if(REALITY_CANHEAR(reality, session, peer, NULL))
+    {
+      APP_SENDCHAT(v, peer, session, (const char *)bp->payload, (int)bp->payloadlen, sequence);
+    }
+  }
+}
+
+static void APP_CHATFROMCLONE(APP *v, WSSESSION *session, BUSPACKAGE *bp)
+{
+  if(!session->canspeak)
+  {
+    return;
+  }
+  REALITY *reality = session->reality;
+  if(!reality)
+  {
+    return;
+  }
+
+  char text[BUSPACKAGE_MAXPAYLOAD + 1];
+  int textlen = (int)bp->payloadlen;
+  memcpy(text, bp->payload, (size_t)textlen);
+  text[textlen] = '\0';
+
+  if(!session->ttsopen)
+  {
+    /* Utterance start: TTS for this utterance only when a
+       human is in the hearing set right now (design 7.4). */
+    session->ttsopen = TRUE;
+    session->ttsenabled = FALSE;
+    for(int i = 0; i < reality->participantcount; i++)
+    {
+      WSSESSION *peer = reality->participants[i];
+      if(peer != session && !WSSESSION_ISCLONE(peer) && REALITY_CANHEAR(reality, session, peer, NULL))
+      {
+        session->ttsenabled = TRUE;
+      }
+    }
+    session->lastvoiceat = APP_NOW();
+    if(!session->speaking)
+    {
+      session->speaking = TRUE;
+      APP_BROADCASTSPEAKING(v, session);
+    }
+  }
+
+  uint32_t sequence = session->chatsequence++;
+  for(int i = 0; i < reality->participantcount; i++)
+  {
+    WSSESSION *peer = reality->participants[i];
+    if(peer == session)
+    {
+      continue;
+    }
+    if(REALITY_CANHEAR(reality, session, peer, NULL))
+    {
+      APP_SENDCHAT(v, peer, session, text, textlen, sequence);
+    }
+  }
+
+  if(session->ttsenabled)
+  {
+    SPEECH_SAYTEXT(v->speech, session, text, FALSE);
+  }
+}
+
+static void APP_ENDSTREAM(APP *v, WSSESSION *session)
+{
+  REALITY *reality = session->reality;
+  BOOL wasclone = WSSESSION_ISCLONE(session);
+  BOOL ttswasenabled = session->ttsenabled;
+
+  if(!wasclone)
+  {
+    SPEECH_ENDUTTERANCE(v->speech, session);
+  }
+  else if(session->ttsopen)
+  {
+    if(session->ttsenabled)
+    {
+      SPEECH_SAYTEXT(v->speech, session, "", TRUE);
+    }
+    session->ttsopen = FALSE;
+    session->ttsenabled = FALSE;
+  }
+
+  if(reality)
+  {
+    for(int i = 0; i < reality->participantcount; i++)
+    {
+      WSSESSION *peer = reality->participants[i];
+      if(peer == session)
+      {
+        continue;
+      }
+      if(REALITY_CANHEAR(reality, session, peer, NULL))
+      {
+        APP_SENDENDSTREAM(v, peer, session, TRUE);
+      }
+    }
+  }
+
+  /* A clone whose TTS is still playing stays "speaking" until
+     the last synthesised PCM is distributed (speech poll). */
+  if(session->speaking && !(wasclone && ttswasenabled && SPEECH_TTSACTIVE(v->speech, session)))
+  {
+    session->speaking = FALSE;
+    APP_BROADCASTSPEAKING(v, session);
+  }
+}
+
+static void APP_ONTEXT(APP *v, SPEECHDONE *done)
+{
+  WSSESSION *speaker = done->session;
+  if(!APP_SESSIONALIVE(v, speaker) || !speaker->reality)
+  {
+    return;
+  }
+  REALITY *reality = speaker->reality;
+  uint32_t sequence = speaker->chatsequence++;
+  int textlen = (int)strlen(done->text);
+
+  for(int i = 0; i < reality->participantcount; i++)
+  {
+    WSSESSION *peer = reality->participants[i];
+    if(peer == speaker)
+    {
+      continue;
+    }
+    if(!REALITY_CANHEAR(reality, speaker, peer, NULL))
+    {
+      continue;
+    }
+    /* Partials stream to clones (Brains) as they arrive;
+       humans get the final transcript as subtitles. */
+    if(WSSESSION_ISCLONE(peer) || done->final)
+    {
+      APP_SENDCHAT(v, peer, speaker, done->text, textlen, sequence);
+    }
+  }
+
+  if(done->final)
+  {
+    WSSESSION *clone = speaker->sttclone;
+    if(clone && APP_SESSIONALIVE(v, clone) && clone->reality == reality)
+    {
+      SPEECH_CREDITSTT(v->speech, clone, done->seconds);
+      APP_FLUSHUSAGE(v, clone);
+    }
+    speaker->sttclone = NULL;
+  }
+}
+
+static void APP_ONTTS(APP *v, SPEECHDONE *done)
+{
+  WSSESSION *clone = done->session;
+  if(!APP_SESSIONALIVE(v, clone) || !clone->reality)
+  {
+    return;
+  }
+  REALITY *reality = clone->reality;
+
+  clone->lastvoiceat = APP_NOW();
+  if(!clone->speaking)
+  {
+    clone->speaking = TRUE;
+    APP_BROADCASTSPEAKING(v, clone);
+  }
+
+  for(int i = 0; i < reality->participantcount; i++)
+  {
+    WSSESSION *peer = reality->participants[i];
+    if(peer == clone || WSSESSION_ISCLONE(peer))
+    {
+      continue;
+    }
+    float gain = 0;
+    if(REALITY_CANHEAR(reality, clone, peer, &gain))
+    {
+      APP_SENDPCM(v, peer, clone, done->pcm, done->samples, gain);
+    }
+  }
+
+  if(done->utteranceend)
+  {
+    if(clone->speaking)
+    {
+      clone->speaking = FALSE;
+      APP_BROADCASTSPEAKING(v, clone);
+    }
+    APP_FLUSHUSAGE(v, clone);
+  }
+}
+
+APP *APP_CREATE(const char *apibase, const char *cortexbase, BOOL subtitles)
+{
+  APP *v = malloc(sizeof(APP));
+  if(!v)
+  {
+    return NULL;
+  }
+  memset(v, 0, sizeof(APP));
+  v->subtitles = subtitles;
+  v->lasttick = APP_NOW();
+  v->hellowindowstart = v->lasttick;
+
+  v->api = YVONTAAPI_CREATE(apibase);
+  if(!v->api)
+  {
+    free(v);
+    return NULL;
+  }
+  v->speech = SPEECH_CREATE(cortexbase);
+  if(!v->speech)
+  {
+    YVONTAAPI_DESTROY(v->api);
+    free(v);
+    return NULL;
+  }
+  return v;
 }
 
 void APP_DESTROY(APP *v)
 {
-    if (v)
+  if(!v)
+  {
+    return;
+  }
+  for(int i = 0; i < v->realitycount; i++)
+  {
+    REALITY_DESTROY(v->realities[i]);
+  }
+  SPEECH_DESTROY(v->speech);
+  YVONTAAPI_DESTROY(v->api);
+  free(v);
+}
+
+void APP_DATA(APP *v, WEBSOCKETSERVER *ws, WSSESSION *session, BUSPACKAGE *bp)
+{
+  v->ws = ws;
+
+  if(!BUSPACKAGE_VALIDATE(bp))
+  {
+    APP_VIOLATION(v, session, "invalid package");
+    return;
+  }
+
+  if(bp->type == BUSPACKAGEMT_HELLO)
+  {
+    APP_HELLO(v, session, bp);
+    return;
+  }
+
+  if(!session->authenticated)
+  {
+    APP_VIOLATION(v, session, "package before hello");
+    return;
+  }
+
+  switch(bp->type)
+  {
+    case BUSPACKAGEMT_BYE:
+      APP_LEAVE(v, session);
+      APP_CLOSESESSION(session);
+      break;
+
+    case BUSPACKAGEMT_MOVEMENT:
     {
-        if (v->tts)
-        {
-            ELEVENLABSTTS_DESTROY(v->tts);
-            v->tts = NULL;
-        }
-
-        if (v->llm)
-        {
-            LLM_DESTROY(v->llm);
-            v->llm = NULL;
-        }
-
-        if (v->gstt)
-        {
-            GROKSTT_FINISH(v->gstt);
-            GROKSTT_DESTROY(v->gstt);
-            v->gstt = NULL;
-        }
-
-        if (v->bp)
-        {
-            BUSPACKAGE_DESTROY(v->bp);
-            v->bp = NULL;
-        }
-        free(v);
+      if(session->canmove && bp->payloadlen == sizeof(BUSPACKAGEMOVEINPUT))
+      {
+        BUSPACKAGEMOVEINPUT *input = (BUSPACKAGEMOVEINPUT *)bp->payload;
+        float inputx = input->inputx;
+        float inputz = input->inputz;
+        if(inputx < -1.0f) inputx = -1.0f;
+        if(inputx > 1.0f) inputx = 1.0f;
+        if(inputz < -1.0f) inputz = -1.0f;
+        if(inputz > 1.0f) inputz = 1.0f;
+        session->inputx = inputx;
+        session->inputz = inputz;
+        session->inputheading = input->heading;
+        session->inputstate = input->state;
+      }
+      break;
     }
+
+    case BUSPACKAGEMT_PCM:
+      if(WSSESSION_ISCLONE(session))
+      {
+        /* Brains normally sends no PCM (design 7.4); clone
+           speech arrives as text and is synthesised here. */
+        APP_VIOLATION(v, session, "pcm from clone");
+      }
+      else
+      {
+        APP_PCMFROMHUMAN(v, session, bp);
+      }
+      break;
+
+    case BUSPACKAGEMT_CHAT:
+      if(WSSESSION_ISCLONE(session))
+      {
+        APP_CHATFROMCLONE(v, session, bp);
+      }
+      else
+      {
+        APP_CHATFROMHUMAN(v, session, bp);
+      }
+      break;
+
+    case BUSPACKAGEMT_ENDSTREAM:
+      APP_ENDSTREAM(v, session);
+      break;
+
+    case BUSPACKAGEMT_PING:
+    {
+      BUSPACKAGE pong;
+      BUSPACKAGE_INIT(&pong, BUSPACKAGEMT_PONG, ++v->serial, NULL, 0);
+      WEBSOCKETSERVER_QUEUE(v->ws, session, &pong);
+      break;
+    }
+
+    case BUSPACKAGEMT_RECORDING:
+      /* Accepted and ignored: recording is a client-side
+         concern in this design. */
+      break;
+
+    default:
+      APP_VIOLATION(v, session, "unexpected package type");
+      break;
+  }
+}
+
+void APP_CLOSED(APP *v, WSSESSION *session)
+{
+  if(session->reality || session->authenticated)
+  {
+    APP_LEAVE(v, session);
+  }
+  else
+  {
+    SPEECH_FORGET(v->speech, session);
+  }
+}
+
+void APP_TICK(APP *v, WEBSOCKETSERVER *ws)
+{
+  v->ws = ws;
+
+  YVONTAAPIDONE apidone;
+  while(YVONTAAPI_POLL(v->api, &apidone))
+  {
+    if(apidone.kind == YVONTAAPIDONE_RESOLVE)
+    {
+      APP_ONRESOLVE(v, &apidone);
+    }
+    else if(apidone.kind == YVONTAAPIDONE_MAP)
+    {
+      APP_ONMAP(v, &apidone);
+    }
+    else if(apidone.kind == YVONTAAPIDONE_USAGE)
+    {
+      if(!apidone.ok)
+      {
+        E("usage report failed (code %d)", apidone.code);
+      }
+      free(apidone.geometry);
+    }
+  }
+
+  SPEECHDONE speechdone;
+  while(SPEECH_POLL(v->speech, &speechdone))
+  {
+    if(speechdone.kind == SPEECHDONE_TEXT && speechdone.text)
+    {
+      APP_ONTEXT(v, &speechdone);
+    }
+    else if(speechdone.kind == SPEECHDONE_PCM && speechdone.pcm)
+    {
+      APP_ONTTS(v, &speechdone);
+    }
+    free(speechdone.text);
+    free(speechdone.pcm);
+  }
+
+  double now = APP_NOW();
+  if(now - v->lasttick < (double)REALITY_TICKSECONDS)
+  {
+    return;
+  }
+  float dt = (float)(now - v->lasttick);
+  v->lasttick = now;
+
+  for(int r = 0; r < v->realitycount; r++)
+  {
+    REALITY *reality = v->realities[r];
+    REALITY_TICK(reality, dt);
+
+    for(int i = 0; i < reality->participantcount; i++)
+    {
+      WSSESSION *session = reality->participants[i];
+
+      BUSPACKAGE bp;
+      REALITY_NEARBYUPDATE(reality, session, &bp, ++v->serial);
+      uint64_t hash = 1469598103934665603ULL;
+      for(uint32_t b = 0; b < bp.payloadlen; b++)
+      {
+        hash ^= bp.payload[b];
+        hash *= 1099511628211ULL;
+      }
+      if(hash != session->lastnearbyhash)
+      {
+        session->lastnearbyhash = hash;
+        WEBSOCKETSERVER_QUEUE(v->ws, session, &bp);
+      }
+
+      if(session->speaking && now - session->lastvoiceat > 2.0 && !SPEECH_TTSACTIVE(v->speech, session))
+      {
+        session->speaking = FALSE;
+        APP_BROADCASTSPEAKING(v, session);
+      }
+    }
+  }
 }

@@ -1,38 +1,67 @@
-cmake_minimum_required(VERSION 3.10)
+cmake_minimum_required(VERSION 3.16)
 project(axon C)
 
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
 
-# 1. Define the executable and point to the files inside src/
-add_executable(axon 
-    src/commons.c
-    src/main.c 
-    src/app.c
-    src/log.c
-    src/linkedlist.c
-    src/websocketserver.c
-    src/buspackage.c
-    src/bus.c
-    src/wssession.c
-    src/wssessionmanager.c
-    src/grokstt.c
-    src/grokllm.c
-    src/elevenlabstts.c
-    src/packagering.c
-    src/llmmanager.c
-    src/ollama.c
+if(NOT CMAKE_BUILD_TYPE)
+  set(CMAKE_BUILD_TYPE Release)
+endif()
+
+option(AXON_ASAN "Build with AddressSanitizer/UBSan" OFF)
+
+find_package(Threads REQUIRED)
+find_package(OpenSSL REQUIRED)
+find_package(ZLIB REQUIRED)
+
+find_library(WEBSOCKETS_LIBRARY NAMES websockets REQUIRED)
+find_library(CURL_LIBRARY NAMES curl REQUIRED)
+find_library(NGHTTP2_LIBRARY NAMES nghttp2 REQUIRED)
+find_library(CJSON_LIBRARY NAMES cjson REQUIRED)
+find_path(CJSON_INCLUDE_DIR NAMES cjson/cJSON.h REQUIRED)
+
+add_executable(axon
+  src/main.c
+  src/app.c
+  src/config.c
+  src/commons.c
+  src/linkedlist.c
+  src/log.c
+  src/buspackage.c
+  src/packagering.c
+  src/wssession.c
+  src/wssessionmanager.c
+  src/websocketserver.c
+  src/yvontaapi.c
+  src/speech.c
+  src/map.c
+  src/reality.c
 )
 
-# 2. Tell the compiler where to look for your header files (.h)
-target_include_directories(axon PRIVATE 
-    include
-    # src   # Uncomment this if your header files are inside the src/ folder instead
+target_include_directories(axon PRIVATE src ${CJSON_INCLUDE_DIR})
+target_compile_options(axon PRIVATE -Wall -Wextra)
+target_link_libraries(axon PRIVATE
+  Threads::Threads
+  ${WEBSOCKETS_LIBRARY}
+  ${CURL_LIBRARY}
+  ${NGHTTP2_LIBRARY}
+  OpenSSL::SSL
+  OpenSSL::Crypto
+  ${CJSON_LIBRARY}
+  ZLIB::ZLIB
+  z
+  m
 )
 
-# 3. Add Libraries (e.g., pthread required for your mutex locks)
-target_link_libraries(axon PRIVATE pthread websockets curl cjson)
+if(AXON_ASAN)
+  target_compile_options(axon PRIVATE -fsanitize=address,undefined -g)
+  target_link_options(axon PRIVATE -fsanitize=address,undefined)
+endif()
 
-# 4. Add Compiler Flags (Optional: add AddressSanitizer and debug symbols for debugging crashes)
-target_compile_options(axon PRIVATE -g -fsanitize=address)
-target_link_options(axon PRIVATE -fsanitize=address)
+install(TARGETS axon RUNTIME DESTINATION bin)
+
+set(CPACK_GENERATOR "DEB")
+set(CPACK_PACKAGE_NAME "yvonta-axon")
+set(CPACK_PACKAGE_VERSION "0.0.1")
+set(CPACK_PACKAGE_CONTACT "dirkjan@yvonta.com")
+include(CPack)

@@ -21,4 +21,3 @@ CRESULT LOG_CREATE(BOOL write, BOOL mem, BOOL std, int (*logfuncptr)(char *));
 void LOG_DESTROY();
 CRESULT LOG_MSG(const char *fmt, ...);
 CRESULT LOG_POLL(char *outbuffer, int maxsize);
-

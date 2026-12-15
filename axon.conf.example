@@ -1,0 +1,32 @@
+# Axon - example configuration.
+# Copy to axon.conf and fill in, then run: ./axon --config axon.conf
+# Every value here can also be set from the environment as
+# AXON_<KEY> in capitals (AXON_PORT, AXON_APIBASEURL, ...);
+# the environment wins over the file. Placeholder values only -
+# never commit a filled-in file. (Axon never holds API keys of
+# its own; the apikey arrives per connection in the hello
+# package and is forwarded to the Yvonta API.)
+
+# WebSocket listen port (design: 8079).
+port=8079
+
+# Yvonta API base URL (canonical host, design decision
+# 2026-12-14). User resolve, map geometry and usage reports
+# go here.
+apibaseurl=https://yvonta.net
+
+# Cortex base URL - the shared speech service (Whisper STT /
+# Chatterbox TTS). Leave empty to run text-only: no speech
+# conversion is attempted and clone text stays text.
+cortexbaseurl=
+
+# 1 = transcribe human speech even when no clone is in the
+# hearing set, so human clients get subtitles. Default 0.
+subtitles=0
+
+# TLS (optional). When both are set, Axon serves wss:// with
+# these files; without them it serves plain ws:// and logs a
+# development warning. In production, terminate TLS at a
+# reverse proxy or set the paths here.
+#certpath=/path/to/fullchain.pem
+#keypath=/path/to/privkey.pem

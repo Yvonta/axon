@@ -18,7 +18,7 @@ WSSESSION *WSSESSIONMANAGER_NEW(WSSESSIONMANAGER *v, struct lws *wsi)
   {
     return NULL;
   }
-    
+
   for(int i = 0; i < WSSESSIONMANAGER_MAXSESSIONS; i++)
   {
     if(v->sessions[i] == NULL)
@@ -41,14 +41,14 @@ WSSESSION *WSSESSIONMANAGER_GET(WSSESSIONMANAGER *v, struct lws *wsi)
   {
     return NULL;
   }
-  
+
   for(int i = 0; i < WSSESSIONMANAGER_MAXSESSIONS; i++)
   {
     if(v->sessions[i] != NULL)
     {
       if(v->sessions[i]->wsi == wsi)
       {
-	  return v->sessions[i];     	
+	  return v->sessions[i];
       }
     }
   }
@@ -62,7 +62,7 @@ void WSSESSIONMANAGER_END(WSSESSIONMANAGER *v, struct lws *wsi)
   {
     return;
   }
-  
+
   for(int i = 0; i < WSSESSIONMANAGER_MAXSESSIONS; i++)
   {
     if(v->sessions[i] != NULL)
@@ -70,13 +70,31 @@ void WSSESSIONMANAGER_END(WSSESSIONMANAGER *v, struct lws *wsi)
       if(v->sessions[i]->wsi == wsi)
       {
 	  WSSESSION_DESTROY(v->sessions[i]);
-	  v->sessions[i] = NULL; 
-	  return;       	
+	  v->sessions[i] = NULL;
+	  return;
       }
     }
   }
-  
+
   return;
+}
+
+int WSSESSIONMANAGER_COUNT(WSSESSIONMANAGER *v)
+{
+  if(!v)
+  {
+    return 0;
+  }
+
+  int count = 0;
+  for(int i = 0; i < WSSESSIONMANAGER_MAXSESSIONS; i++)
+  {
+    if(v->sessions[i] != NULL)
+    {
+      count++;
+    }
+  }
+  return count;
 }
 
 
@@ -84,17 +102,16 @@ void WSSESSIONMANAGER_DESTROY(WSSESSIONMANAGER *v)
 {
   if(v)
   {
-    
+
     for(int i = 0; i < WSSESSIONMANAGER_MAXSESSIONS; i++)
     {
       if(v->sessions[i] != NULL)
       {
 	 WSSESSION_DESTROY(v->sessions[i]);
-         v->sessions[i] = NULL;   
+         v->sessions[i] = NULL;
       }
     }
-    
+
     free(v);
   }
 }
-

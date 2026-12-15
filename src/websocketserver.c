@@ -1,18 +1,23 @@
 #include "websocketserver.h"
 
+static WEBSOCKETSERVER *websocketservertick = NULL;
+static void WEBSOCKETSERVER_TICKSUL(lws_sorted_usec_list_t *sul);
+
 // Callback-functie die alle WebSocket-events afhandelt
 static int WEBSOCKETSERVER_CALLBACK(struct lws *wsi, enum lws_callback_reasons reason,
-                                   void *user, void *in, size_t len) 
+                                   void *user, void *in, size_t len)
 {
     struct lws_context *context = lws_get_context(wsi);
     WEBSOCKETSERVER *v = (WEBSOCKETSERVER *)lws_context_user(context);
 
-    switch (reason) 
+    (void)user;
+
+    switch (reason)
     {
         case LWS_CALLBACK_ESTABLISHED:
-        {   
+        {
           E("New client connected!");
-          WSSESSIONMANAGER_NEW(v->sm, wsi);	
+          WSSESSIONMANAGER_NEW(v->sm, wsi);
         } break;
         case LWS_CALLBACK_RECEIVE:
         {
@@ -78,121 +83,56 @@ static int WEBSOCKETSERVER_CALLBACK(struct lws *wsi, enum lws_callback_reasons r
                     session->receivedbytes = 0;
                 }
             }
-        } break;/*        
-case LWS_CALLBACK_RECEIVE:
-{
-    WSSESSION *session = WSSESSIONMANAGER_GET(v->sm, wsi);
-    if (!session)
-    {
-        break;
-    }
-
-    const unsigned char *inp = (const unsigned char *)in;
-    size_t remaining = len;
-
-    while (remaining > 0)
-    {
-        size_t space = sizeof(BUSPACKAGE) - (size_t)session->receivedbytes;
-        size_t take = (remaining < space) ? remaining : space;
-
-        memcpy(((unsigned char *)&session->bp) + session->receivedbytes, inp, take);
-        session->receivedbytes += (int)take;
-        inp += take;
-        remaining -= take;
-
-        if (session->receivedbytes >= (int)sizeof(BUSPACKAGE))
-        {
-            if (v && v->funptr)
-            {
-                v->funptr(session, wsi, &session->bp);
-            }
-            session->receivedbytes -= (int)sizeof(BUSPACKAGE);
-        }
-    }
-} break;*//*
-        case LWS_CALLBACK_RECEIVE:
-        { 
-          WSSESSION *session = WSSESSIONMANAGER_GET(v->sm, wsi);
-          if(!session)
-          {
-            break; 
-          }	
-        
-          // Check for buffer overflow against fixed size package
-          if(session->receivedbytes + len > sizeof(BUSPACKAGE)) 
-          {
-            //E("Error: Package size overflow! Resetting buffer. %i %i %i", session->receivedbytes, len, sizeof(BUSPACKAGE));
-            
-            size_t nlen = sizeof(BUSPACKAGE) - session->receivedbytes;
-            if(nlen > 0)
-            {
-               return 0;
-            }
-            memcpy(((char*)&session->bp) + session->receivedbytes, in, nlen);
-            
-            if (v && v->funptr) 
-            {
-              // Pass the pointer correctly to the handler function
-              v->funptr(session, wsi, &session->bp);
-            }
-
-            session->receivedbytes = (session->receivedbytes + len) - sizeof(BUSPACKAGE); 
-            memcpy(((char*)&session->bp), in+nlen, session->receivedbytes);
-            return 0;
-          }
-
-          // Copy incoming bytes directly into the session's package buffer pointer
-          memcpy(((char*)&session->bp) + session->receivedbytes, in, len);
-          session->receivedbytes += len;
-
-          if(session->receivedbytes == sizeof(BUSPACKAGE)) 
-          {
-            if (v && v->funptr) 
-            {
-              // Pass the pointer correctly to the handler function
-              v->funptr(session, wsi, &session->bp);
-            }
-            session->receivedbytes = 0; 
-          }
         } break;
-*/
         case LWS_CALLBACK_CLOSED:
-        { 
+        {
           E("Client disconnected.");
-          WSSESSIONMANAGER_END(v->sm, wsi);	
+          WSSESSION *session = WSSESSIONMANAGER_GET(v->sm, wsi);
+          if(session && v->closedfunptr)
+          {
+            /* The app cleans up reality/speech state first;
+               the session itself is destroyed after. */
+            v->closedfunptr(session);
+          }
+          WSSESSIONMANAGER_END(v->sm, wsi);
           break;
         }
-        
+
         case LWS_CALLBACK_SERVER_WRITEABLE:
-        {   if(!v) 
+        {   if(!v)
             {
               break;
             }
-            
+
             WSSESSION *session = WSSESSIONMANAGER_GET(v->sm, wsi);
             if(!session)
             {
-              break; 
-            }	
-            
+              break;
+            }
+
             size_t available = PACKAGERING_AVAILABLEREAD(session->rb);
             if(available > 0)
             {
                BUSPACKAGE bp;
                PACKAGERING_READ(session->rb, &bp);
-               if(WEBSOCKETSERVER_SEND(wsi, &bp) < 0) 
+               if(WEBSOCKETSERVER_SEND(wsi, &bp) < 0)
                {
                   return -1; // Verbinding sluiten bij schrijffout
                }
-               
+
                available = PACKAGERING_AVAILABLEREAD(session->rb);
                if(available > 0)
                {
                  lws_callback_on_writable(wsi);
-               }  
+               }
+            }
+
+            if(available == 0 && session->closeafterflush)
+            {
+               return -1; // Fout is verstuurd, nu netjes sluiten
             }
          } break;
-        
+
         default:
             break;
     }
@@ -212,17 +152,19 @@ static struct lws_protocols protocols[] = {
     { NULL, NULL, 0, 0, 0, NULL, 0 } /* Einde van de lijst (terminator) */
 };
 
-WEBSOCKETSERVER *WEBSOCKETSERVER_CREATE(int port, void (*funptr)(WSSESSION *session, struct lws *wsi, BUSPACKAGE *bp))
+WEBSOCKETSERVER *WEBSOCKETSERVER_CREATE(int port, const char *certpath, const char *keypath, void (*funptr)(WSSESSION *session, struct lws *wsi, BUSPACKAGE *bp), void (*closedfunptr)(WSSESSION *session))
 {
     WEBSOCKETSERVER *v = malloc(sizeof(WEBSOCKETSERVER));
     if (!v)
     {
       return NULL; // Safety check
     }
-    
+    memset(v, 0, sizeof(WEBSOCKETSERVER));
+
     v->sm = WSSESSIONMANAGER_CREATE();
     v->funptr = funptr;
-    
+    v->closedfunptr = closedfunptr;
+
     struct lws_context_creation_info info;
 
     // Initialiseer de context configuratie
@@ -232,39 +174,39 @@ WEBSOCKETSERVER *WEBSOCKETSERVER_CREATE(int port, void (*funptr)(WSSESSION *sess
     info.gid = -1;
     info.uid = -1;
     info.user = v;
-    
-    // --- READ CERTIFICATES FROM ENVIRONMENT VARIABLES ---
-    char *cert_path = getenv("WSS_CERT_PATH");
-    char *key_path = getenv("WSS_KEY_PATH");
 
-    if (cert_path && key_path) 
+    // --- CERTIFICATES FROM THE CONFIG (certpath/keypath) ---
+    const char *cert_path = certpath ? certpath : "";
+    const char *key_path = keypath ? keypath : "";
+
+    if (cert_path[0] && key_path[0])
     {
         info.ssl_cert_filepath = cert_path;
         info.ssl_private_key_filepath = key_path;
-        
+
         // This option tells libwebsockets to initialize its SSL/TLS engine
         info.options |= LWS_SERVER_OPTION_DO_SSL_GLOBAL_INIT;
-        
-        // Optional: info.options |= LWS_SERVER_OPTION_REDIRECT_HTTP_TO_HTTPS;
-        
-        E("[WSS] Launching securely using environment variables.");
-        E("[WSS] Cert: %s\n", cert_path);
-        E("[WSS] Key:  %s\n", key_path);
-    } 
-    else 
-    {
-        E("Missing WSS_CERT_PATH or WSS_KEY_PATH environment vars. Falling back to unsecure WS.");
+
+        E("[WSS] Launching securely using certpath/keypath from config.");
     }
-    // ----------------------------------------------------    
-    
+    else
+    {
+        E("No certpath/keypath set in config. Falling back to unsecure WS (dev only).");
+    }
+    // ----------------------------------------------------
 
     // Maak de libwebsockets context aan
     v->context = lws_create_context(&info);
-    if (!v->context) 
+    if (!v->context)
     {
-        E("Initialisatie van libwebsockets context mislukt\n");
+        E("Initialisatie van libwebsockets context mislukt");
+        WSSESSIONMANAGER_DESTROY(v->sm);
+        free(v);
         return NULL;
     }
+
+    websocketservertick = v;
+    lws_sul_schedule(v->context, 0, &v->sul, WEBSOCKETSERVER_TICKSUL, 50000);
 
     return v;
 }
@@ -279,15 +221,34 @@ void WEBSOCKETSERVER_DESTROY(WEBSOCKETSERVER *v)
   	  WSSESSIONMANAGER_DESTROY(v->sm);
   	  v->sm = NULL;
   	}
+  	lws_sul_cancel(&v->sul);
+  	websocketservertick = NULL;
   	lws_context_destroy(v->context);
-  	
+
   	free(v);
+  }
+}
+
+/* A periodic scheduled event (sul) keeps lws_service waking
+   on a steady cadence even while every connected client is
+   idle: with this libwebsockets build the service poll
+   otherwise sleeps until the next socket event, which would
+   stall the app-level completion queues (API and speech
+   results) behind client traffic. The callback only re-arms
+   itself; all real work stays in the main loop. */
+static void WEBSOCKETSERVER_TICKSUL(lws_sorted_usec_list_t *sul)
+{
+  (void)sul;
+  WEBSOCKETSERVER *v = websocketservertick;
+  if(v && v->context)
+  {
+    lws_sul_schedule(v->context, 0, &v->sul, WEBSOCKETSERVER_TICKSUL, 50000);
   }
 }
 
 void WEBSOCKETSERVER_TICK(WEBSOCKETSERVER *v)
 {
-  lws_service(v->context, -1);
+  lws_service(v->context, 10);
 }
 
 int WEBSOCKETSERVER_SEND(struct lws *wsi, BUSPACKAGE *bp)
@@ -311,155 +272,15 @@ int WEBSOCKETSERVER_SEND(struct lws *wsi, BUSPACKAGE *bp)
     return n; // Geeft het aantal verzonden bytes terug
 }
 
-void WEBSOCKETSERVER_SENDALL(WEBSOCKETSERVER *v, BUSPACKAGE *bp)
+BOOL WEBSOCKETSERVER_QUEUE(WEBSOCKETSERVER *v, WSSESSION *session, BUSPACKAGE *bp)
 {
-  if (!v || !bp) return;
+    if (!v || !session || !bp) return FALSE;
 
-
-  for(int i = 0; i < WSSESSIONMANAGER_MAXSESSIONS; i++)
-  {
-     if(v->sm->sessions[i] != NULL)
-     {
-       WEBSOCKETSERVER_SEND(v->sm->sessions[i]->wsi, bp);     
-     }
-  }
-}
-
-int WEBSOCKETSERVER_SENDCHAT(WEBSOCKETSERVER *v, struct lws *wsi, char *msg)
-{
-    if (!wsi || !msg) return -1;
-
-    WSSESSION *session = WSSESSIONMANAGER_GET(v->sm, wsi);
-    if(!session)
+    if(!WSSESSION_QUEUE(session, bp))
     {
-      return -1; 
-    }	
-
-    size_t available = PACKAGERING_AVAILABLEWRITE(session->rb);
-    if(available <= 0)
-    {
-      return -1;    
+      return FALSE;
     }
 
-    BUSPACKAGE bp;
-    
-    memset(&bp, 0, sizeof(BUSPACKAGE));
-    
-    bp.fixed = 0xDEADBEEF;
-    bp.type = 1;
-    bp.payloadlen = strlen(msg);
-
-    if(bp.payloadlen > sizeof(bp.payload))
-    {
-      return -1;
-    }  
-    memcpy(bp.payload, msg, bp.payloadlen);
-
-    PACKAGERING_WRITE(session->rb, &bp);
-    
-    lws_callback_on_writable(wsi);
-    lws_cancel_service(v->context);
-
-    return sizeof(BUSPACKAGE);
+    lws_callback_on_writable(session->wsi);
+    return TRUE;
 }
-
-void WEBSOCKETSERVER_SENDCHATALL(WEBSOCKETSERVER *v, char *msg)
-{
-    if (!v || !msg) return;
-
-    BUSPACKAGE *bp = BUSPACKAGE_CREATE();
-    
-    if(!bp)
-    {
-    	return;
-    }
-    
-    memset(bp, 0, sizeof(BUSPACKAGE));
-    bp->fixed = 0xDEADBEEF;
-    bp->type = 1;
-    bp->payloadlen = strlen(msg);
-    
-    if(bp->payloadlen > sizeof(bp->payload))
-    {
-      BUSPACKAGE_DESTROY(bp);
-      return;
-    }  
-    memcpy(bp->payload, msg, bp->payloadlen);
-
-    WEBSOCKETSERVER_SENDALL(v, bp);
-
-    BUSPACKAGE_DESTROY(bp);
-}
-
-
-int WEBSOCKETSERVER_SENDPCM(WEBSOCKETSERVER *v, struct lws *wsi, char *pcm, int len)
-{
-    if(!wsi || !pcm) 
-    {
-      return -1;
-    }
-
-    WSSESSION *session = WSSESSIONMANAGER_GET(v->sm, wsi);
-    if(!session)
-    {
-      return -1; 
-    }	
-
-    size_t available = PACKAGERING_AVAILABLEWRITE(session->rb);
-    if(available <= 0)
-    {
-      return -1;    
-    }
-
-    BUSPACKAGE bp;
-      
-    memset(&bp, 0, sizeof(BUSPACKAGE));
-    bp.fixed = 0xDEADBEEF;
-    bp.type = 2;
-    bp.payloadlen = len;
-
-    if(bp.payloadlen > sizeof(bp.payload))
-    {
-      E("Error: Payload to big!");
-      return -1;
-    }  
-    memcpy(bp.payload, pcm, bp.payloadlen);
-     
-    PACKAGERING_WRITE(session->rb, &bp);
-    
-    lws_callback_on_writable(wsi);
-    lws_cancel_service(v->context);
-    
-    return sizeof(BUSPACKAGE);
-}
-
-void WEBSOCKETSERVER_SENDPCMALL(WEBSOCKETSERVER *v, char *pcm, int len)
-{
-  if (!v || !pcm) return;
-
-
-  for(int i = 0; i < WSSESSIONMANAGER_MAXSESSIONS; i++)
-  {
-     if(v->sm->sessions[i] != NULL)
-     {
-       WEBSOCKETSERVER_SENDPCM(v, v->sm->sessions[i]->wsi, pcm, len);
-     }
-  }
-}
-
-
-void WEBSOCKETSERVER_SENDPCMOTHERS(WEBSOCKETSERVER *v, struct lws *wsi, char *pcm, int len)
-{
-  if (!v || !pcm) return;
-
-
-  for(int i = 0; i < WSSESSIONMANAGER_MAXSESSIONS; i++)
-  {
-     if(v->sm->sessions[i] != NULL && wsi != v->sm->sessions[i]->wsi)
-     {
-       WEBSOCKETSERVER_SENDPCM(v, v->sm->sessions[i]->wsi, pcm, len);     
-     }
-  }
-}
-
-

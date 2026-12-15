@@ -10,14 +10,13 @@ typedef _Float64  float64_t;
 #endif
 
 typedef short BOOL;
-typedef int CRESULT; 
+typedef int CRESULT;
 #define TRUE 1
 #define FALSE 0
 #define CFAILED 1
 #define CSUCCESS 0
 
 
-BOOL COMMONS_PARSEFLOAT(const char *str, float *out); 
-BOOL COMMONS_PARSEINT(const char *str, int *out); 
-const char *COMMONS_GETENVIROMENTOR(const char *name, const char *default_value); 
-
+BOOL COMMONS_PARSEFLOAT(const char *str, float *out);
+BOOL COMMONS_PARSEINT(const char *str, int *out);
+const char *COMMONS_GETENVIROMENTOR(const char *name, const char *default_value);
