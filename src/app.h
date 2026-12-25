@@ -19,6 +19,11 @@
 #include "reality.h"
 
 #define APP_MAXREALITIES 16
+#define APP_MAXPLAYBACK SPEECH_MAXCLONES
+/* Realtime TTS pacing: one chunk of 320 samples (20 ms at
+   16000 Hz) per 20 ms of wall clock, per speaking clone. */
+#define APP_PACETICKSECONDS 0.02
+#define APP_PACECHUNKSAMPLES 320
 
 /* The Axon application: protocol dispatch, hello/resolve
    orchestration, presence, the PCM relay with spatial gain,
@@ -43,6 +48,29 @@ typedef struct
   double hellowindowstart;
   BOOL subtitles;
   long long usagecounter;
+  /* Per-clone realtime TTS playback queues (pacing, added
+     2026-12-25): a synthesised sentence used to be blasted
+     to listeners in one burst; now its PCM waits here and
+     APP_PACEPLAYBACK (app.c) plays it out at 50 Hz, so a
+     clone is audibly speaking for exactly the sentence's
+     real duration. Segments are APPPLAYSEGMENT (app.c).
+     endstreams/finaldrained pair a clone's endstream with
+     the drain of its final sentence, in whichever order
+     they arrive, so the endstream relay and the
+     speaking-off happen when the last chunk has gone out,
+     not when the text ended. */
+  struct
+  {
+    WSSESSION *session;
+    void *head; /* APPPLAYSEGMENT */
+    void *tail; /* APPPLAYSEGMENT */
+    double nextat;
+    double lastchunkat;
+    double endstreamat;
+    BOOL started;
+    int endstreams;
+    int finaldrained;
+  } playback[APP_MAXPLAYBACK];
 } APP;
 
 APP *APP_CREATE(const char *apibase, const char *cortexbase, const char *cortexapikey, const char *sttlanguage, BOOL subtitles);

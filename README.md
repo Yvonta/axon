@@ -117,6 +117,59 @@ Types: `1` chat/text, `2` PCM (16000 Hz mono s16), `3` endstream,
 - **Bye (6)** (empty payload): flush usage, leave, close. A disconnect
   without bye is equivalent.
 
+### Realtime TTS pacing (2026-12-25)
+
+A clone's synthesised sentence used to be distributed to listeners in
+one burst the moment Cortex returned it: a five-second sentence
+arrived in a single instant, clients needed seconds of playback
+buffer to smooth it out (the Subworlds client went to a 30-second
+ring), and "speaking" presence was a lie in time — the audio was
+already over at the client before the speaking flag cleared.
+
+Now synthesised PCM waits in a per-clone playback queue in `app.c`
+(`APP_ENQUEUEPCM` / `APP_PACEPLAYBACK`) and is played out at
+realtime: `APP_TICK` runs the pace step on every main-loop pass —
+after the speech-completion poll, before the 10 Hz reality gate —
+and each due 20 ms slice (320 samples) goes to every current hearer
+with *that* listener's gain at that moment, under the existing
+8-byte speaker header and per-speaker sequence. Consequences:
+
+- **Speaking brackets the real playback.** The speaking flag turns
+  on when the first chunk goes out and off when the last chunk has
+  been delivered, followed by the per-speaker endstream relay —
+  exactly the moment the old code sent them at synthesis time.
+  Clones (and clients) can now tell who is *actually* talking.
+- **Joiners start at the cursor.** A listener who comes into
+  hearing range mid-sentence hears it from the current playback
+  position, not from the start; a listener who leaves stops
+  receiving. Positions and rooms are re-evaluated per chunk, so
+  walking toward a speaking clone makes him louder mid-sentence.
+- **Barge-in flushes the queue.** The stop that already existed
+  (human speech in a clone's hearing set) now also drops the
+  paced queue in the same instant — no tail drips out afterwards,
+  and the hearers get the speaker endstream so their per-speaker
+  stream closes cleanly.
+- **Metering is unchanged.** `usagereport` still counts TTS by
+  the characters submitted for synthesis (`SPEECH_QUEUESENTENCE`),
+  reported when the utterance closes. Pacing changes *when*
+  audio is delivered, never *what* is counted: a sentence that
+  is barged in on halfway was already counted in full before
+  this change (the old burst had also already "delivered" it),
+  and it still is.
+- **The wire format is unchanged** — same framing, header and
+  subprotocol; existing clients work as before, just fed at
+  realtime. Once this is live-proven, clients can shrink their
+  per-speaker playback buffers back to a small jitter buffer;
+  the client change itself is a separate step, not part of this
+  one.
+
+One honest corner: barge-in can only stop audio that has reached
+Axon. If a human barges in after the clone's text stream closed
+but before the first synthesised sentence has come back from
+Cortex, there is nothing queued yet to flush; the sentence is
+then paced out when it arrives. That window existed before this
+change too (the burst simply arrived whole) and is unchanged.
+
 All client input is validated server-side (frame magic/version,
 per-type payload rules, finite movement floats); violations are
 counted and repeat offenders are disconnected. Credentials are never
@@ -143,7 +196,12 @@ contract (API-Key auth, WAV-only STT, form-field TTS, the streaming
 WebSocket endpoint) and a mock-client test suite (two-client
 hello/presence, movement caps, PCM room isolation, bye and abrupt
 disconnect, hostile payloads, the streaming speech path, the no-key
-refusal and the per-segment fallback). The suite talks to a Yvonta
+refusal, the per-segment fallback and the realtime TTS pacing:
+section (i) has the mock Cortex answer a `PACE<seconds>:` text with
+that many seconds of ramp PCM whose 20 ms chunks carry their own
+index, and asserts realtime chunk spacing, speaking/endstream
+bracketing, per-listener gains, mid-sentence joins and the
+barge-in flush). The suite talks to a Yvonta
 API on 127.0.0.1:18080 — the real C API when it is already running
 there, otherwise `tests/fakeapi.py`, a stand-in with the same
 resolve/geometry shapes (the full stack needs MariaDB; the original

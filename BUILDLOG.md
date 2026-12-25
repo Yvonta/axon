@@ -345,3 +345,101 @@ Verification:
   original 17/17 against the real API stands above. Live
   Cortex on Dirk's GPU machine (real Whisper/Chatterbox)
   is not testable from here.
+
+## 2026-12-25 - Realtime TTS pacing
+
+Named by Dirk: a clone's whole TTS sentence used to be
+distributed to listeners in one burst the moment Cortex
+returned it. The Subworlds client had to grow a 30-second
+playback ring to survive that (its step 2.1/2.2), and the
+speaking flag was true at instants when no audio was
+actually playing anymore. Axon now delivers clone PCM at
+playback speed, like a real audio stream.
+
+Implementation (all in app.c/app.h; the wire format, the
+speech module and the human relay path are untouched):
+
+- `APP_ONTTS` no longer distributes. It enqueues the
+  synthesised sentence into a per-clone playback queue
+  (`APP.playback[]` in the APP struct, one slot per clone;
+  segments are the file-local `APPPLAYSEGMENT`: raw PCM,
+  sample count, play cursor, utterance-end flag) and takes
+  ownership of the PCM buffer.
+- `APP_PACEPLAYBACK` runs from `APP_TICK` on every main-
+  loop pass - after the API and speech completion polls,
+  before the 10 Hz reality gate - so the loop's existing
+  ~10 ms wake cadence drives a 50 Hz play-out without a
+  new thread or a busy-wait. Per due 20 ms slice it sends
+  the next 320 samples to every current hearer (humans
+  only, as before) with that listener's gain at that
+  moment, under the existing speaker header and the
+  existing per-speaker sequence. An idle or gapped queue
+  restarts its cadence at "now": a slow synthesis stays a
+  pause in the audio, never a catch-up burst.
+- Speaking/endstream semantics moved to the playback:
+  speaking turns on at the first chunk out and off when
+  the last chunk has been delivered; the per-speaker
+  endstream relay and the usage flush happen in
+  `APP_FINISHPLAYBACK` at the same moment. A clone's
+  endstream (text side) now only *registers* the close
+  (`endstreams`/`endstreamat`); the pace step pairs it
+  with the drain of the final sentence (`finaldrained`)
+  in whichever order they arrive. Two bounded fallbacks
+  close an utterance whose final sentence never arrives
+  (synthesis failure): 2 s after the last chunk, or 2 s
+  after the endstream if nothing was ever synthesised.
+- Barge-in: the trigger is now `SPEECH_TTSACTIVE ||
+  APP_PLAYBACKACTIVE` - TTSACTIVE drops once the
+  utterance text is flushed, which is exactly when most
+  playback happens - and the stop also drops the paced
+  queue in the same instant (`APP_DROPPLAYBACK`), with
+  the speaker endstream to the hearers so their streams
+  close. Leaving does the same. Known window, unchanged
+  from before: a barge-in that lands after the text
+  closed but before the first sentence returns from
+  Cortex has nothing queued to flush; that sentence is
+  paced out when it arrives (before this change it
+  arrived as one whole burst instead).
+- Metering deliberately unchanged: TTS is counted in
+  `SPEECH_QUEUESENTENCE` as characters submitted for
+  synthesis and reported at utterance close. A sentence
+  barged in on halfway was counted in full before (the
+  burst had already gone out) and is counted in full
+  now; pacing changes delivery timing, not accounting.
+- With TTS enabled, `APP_CHATFROMCLONE` no longer raises
+  speaking at utterance start (the pace step does, at
+  the first chunk); without TTS it still brackets the
+  text stream as before.
+
+Tests: suite section (i), same style as the rest. The
+mock Cortex answers a `PACE<seconds>:` text with that
+many seconds of ramp PCM whose 20 ms chunk k is the
+constant sample value 2000 + 100*k, so a receiver can
+identify exactly which slice each package holds; the
+client harness gained a timestamped package log. Checks:
+(i) 125 chunks for a 2.5 s sentence, span 2.50 s, ~48
+chunks in the first second, sequences increasing;
+speaking-on within a millisecond of the first chunk and
+speaking-off + endstream at the last chunk; two
+listeners at different distances receive the identical
+chunk sequence with their own gains (ratio 5.87 measured
+vs 5.87 expected from the server-broadcast positions -
+move_to overshoot and personal-space separation make
+spawn positions unreliable, so the test measures);
+a listener who hellos 1.2 s into a 3 s sentence starts
+at chunk 59, hears chunk 149 and the endstream; a
+barge-in after 20 chunks stops the stream (21 chunks
+total, none after the barge, speaking-off received).
+
+Verification:
+- Release and ASan/UBSan builds: -Wall -Wextra, zero
+  warnings.
+- Suite: 25/25 on both builds (20 pre-existing + 5 new
+  pacing checks).
+- Environment note: as in the previous entry, the suite
+  ran against tests/fakeapi.py and the mock Cortex on
+  this VM. What only Dirk's live stack can prove: real
+  Chatterbox sentence lengths arriving whole at a client
+  with a small playback buffer, speaking presence
+  feeling truthful in a live conversation, and the
+  barge-in feel against real synthesis latency.
