@@ -13,9 +13,13 @@ option(AXON_ASAN "Build with AddressSanitizer/UBSan" OFF)
 find_package(Threads REQUIRED)
 
 find_library(WEBSOCKETS_LIBRARY NAMES websockets REQUIRED)
-find_library(CURL_LIBRARY NAMES curl REQUIRED)
 find_library(CJSON_LIBRARY NAMES cjson REQUIRED)
 find_path(CJSON_INCLUDE_DIR NAMES cjson/cJSON.h REQUIRED)
+find_library(CURL_LIB NAMES curl REQUIRED)
+find_library(SSL_LIB NAMES ssl REQUIRED)
+find_library(CRYPTO_LIB NAMES crypto REQUIRED)
+find_library(ARGON2_LIB NAMES argon2 REQUIRED)
+find_library(NGHTTP2_LIB NAMES nghttp2)
 
 add_executable(axon
   src/main.c
@@ -40,8 +44,9 @@ target_compile_options(axon PRIVATE -Wall -Wextra)
 target_link_libraries(axon PRIVATE
   Threads::Threads
   ${WEBSOCKETS_LIBRARY}
-  ${CURL_LIBRARY}
+  ${CURL_LIB}
   ${CJSON_LIBRARY}
+  ${NGHTTP2_LIB} ${SSL_LIB} ${CRYPTO_LIB}
   m
 )
 
