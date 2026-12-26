@@ -443,3 +443,20 @@ Verification:
   with a small playback buffer, speaking presence
   feeling truthful in a live conversation, and the
   barge-in feel against real synthesis latency.
+
+## 2026-12-26 - Dirk's static-libcurl link fix adopted
+The CMakeLists.txt in Yvonta/axon carries Dirk's own
+fix for the static-libcurl link failure (extra finds
+for ssl, crypto, argon2 and nghttp2, plus nghttp2/ssl/
+crypto and z on the link line; his commits "Update
+CMakeLists.txt" + "z"). That version is adopted here
+verbatim, replacing a pkg-config-pattern edit made the
+same day before his repo was checked - his fixes must
+not be overwritten by delivered trees again. Also
+adopted from his repo: .gitignore and build.sh.
+  One adaptation was needed: his NGHTTP2_LIB find has no
+  REQUIRED, so on a machine without the nghttp2 dev
+  library the variable stays NOTFOUND and putting it on
+  the link line is a hard CMake error (hit on the build
+  VM). It is now linked only when found; on Dirk's
+  machine, where it is found, the link line is unchanged.
