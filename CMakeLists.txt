@@ -47,7 +47,7 @@ target_link_libraries(axon PRIVATE
   ${CURL_LIB}
   ${CJSON_LIBRARY}
   ${NGHTTP2_LIB} ${SSL_LIB} ${CRYPTO_LIB}
-  m
+  m z
 )
 
 if(AXON_ASAN)
