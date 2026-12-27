@@ -460,3 +460,97 @@ adopted from his repo: .gitignore and build.sh.
   the link line is a hard CMake error (hit on the build
   VM). It is now linked only when found; on Dirk's
   machine, where it is found, the link line is unchanged.
+
+## 2026-12-26 - Server-side physics: Axon learns the blocks and a y axis
+Commissioned by Dirk the same evening the Subworlds
+client got its local physics (step 8). Until now the
+broadcast position was flat: REALITY_TICK integrated
+intent in 2D against the geometry half and py never
+changed after spawn, so other participants saw you at
+spawn height, unblocked by blocks, while your own
+client stood on the roof.
+
+Built:
+- map.c/map.h: MAP_LOADJSON now also compiles the
+  document's `objects` array into MAPBLOCK AABBs (box
+  exact; sphere by radius box; mesh by the true vertex
+  bbox), with acceptance rules mirroring the client's
+  worldmap.c - same mesh caps (8192 vertices / 24576
+  indices), same skip-on-bad-entry log line, cap 4096
+  blocks. A non-array `objects` logs once and loads
+  without blocks (the one deliberate deviation from
+  the client, which fails the whole document: Axon's
+  geometry is authoritative and has no fallback map).
+  New MAP.groundy: the lowest `floors` y, else the
+  bounds minimum y. MAP_GEOMETRYHASH is untouched -
+  it canonicalises the document as given, objects
+  included, exactly as before. No API change: the
+  geometry endpoint already returned the whole
+  document, objects included.
+- physics.c/physics.h (new): a port of the client's
+  physics module with identical logic and constants
+  (half extent 0.3, height 1.8, gravity 24, jump
+  velocity 8 -> apex 1.33 m, step-up 0.5, fall cap
+  40, substep 0.1 m). The headers of both copies say
+  the numbers must stay in sync.
+- reality.c: per tick the map blocks are converted
+  once into a PHYSICSBOX scratch array; per participant
+  the intent integration is unchanged, MAP_COLLIDE (or
+  the bounds clamp) corrects the wished displacement
+  first as before, and PHYSICS_STEP resolves the rest
+  against the blocks and runs y - gravity, landing on
+  floors and block tops, step-up, push-out. Spawn sets
+  vy = 0 / onground = FALSE: py starts at the spawn's
+  y and settles. Room derivation reads the settled py.
+  REALITY_DISTANCE: no code change - it was already
+  3D (dy included); the decision is to KEEP it 3D, now
+  that py moves, so hearing/nearby hear height too.
+  Documented at the function.
+- The jump flag: BUSPACKAGEINPUTFLAG_JUMP (0x01) in
+  BUSPACKAGEMOVEINPUT.reserved[0] - validation never
+  inspected reserved, so the byte is free. app.c's
+  MOVEMENT handler latches it onto the session
+  (set-only, inside the canmove gate); REALITY_TICK
+  consumes and clears it. Old clients send 0 and never
+  jump; old servers ignore the byte. The Subworlds
+  client latches its Space press and sets the flag in
+  the next intent (WEBSOCKETCLIENT_SENDMOVEMENT gained
+  a jump parameter). Brains needed no change:
+  BRAIN_SENDINTENT memsets the intent (reserved stays
+  0, clones never jump) and clone movement flows
+  through the same handler and tick.
+- Scripted movers stay client-side, documented in
+  physics.h and the README: Axon collides at static
+  map positions; the door's script offset is the one
+  remaining divergence, until server-side scripts.
+
+Tests: the fixture geometry (identical in fakeapi.py
+and seed_fixtures.py) gained four objects placed clear
+of every older path (wall box at x=15, crate 1.2 m at
+(20,-10), sphere at (28,-25), mesh cube at (24,25))
+and a fifth participant, Val, whose resolve spawn
+hangs at (30, 4, 20) (a keyed clone spawn in the real
+seed). New suite section (j), six checks: spawn
+settling seen by an observer (saw y=3.76, settled
+exactly (30, 0, 20)); wall stop at x=14.50 (the face
+14.8 minus half extent 0.3, exact); jump onto the
+crate with the observer receiving py=1.20 standing;
+falling off the edge back to 0; one jump flag -> one
+arc, sampled apex 1.15 inside the 1.05-1.55 band
+around the true 1.33; sphere stop at distance 1.30
+(radius 1 + half extent, exact). Suite: 31/31 on
+Release AND on ASan/UBSan, zero warnings both builds
+(25 pre-existing, pacing included, + 6 new). The
+Subworlds suite stays green after the intent change
+(311 baseline checks + 4 new jump-flag payload checks
+= 315).
+
+Environment note: this VM had lost its libwebsockets/
+libcurl dev packages and the Python test deps since
+the tree was last built here; they were reinstalled
+from the local apt cache / a venv to run the suite -
+an environment repair, not a tree change. What only
+Dirk's machines can prove: two clients watching each
+other stand on blocks and jump, clones walking under
+the new physics in a live world, and the server jump
+arc's feel against the client's own.

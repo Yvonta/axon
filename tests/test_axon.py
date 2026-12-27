@@ -61,8 +61,11 @@ def hello_payload(apikey, userid):
     return apikey.encode().ljust(128, b"\0") + userid.encode().ljust(128, b"\0")
 
 
-def move_payload(inputx, inputz, heading, state=1):
-    return struct.pack("<fffBxxx", inputx, inputz, heading, state)
+def move_payload(inputx, inputz, heading, state=1, jump=False):
+    # The jump flag is bit 0 of reserved[0] (buspackage.h);
+    # without it the payload is byte-identical to before.
+    return struct.pack("<fffB", inputx, inputz, heading, state) + (
+        b"\x01\0\0" if jump else b"\0\0\0")
 
 
 def pcm_payload(amplitude, samples=320):
@@ -644,6 +647,128 @@ async def main():
     await henk.close()
     await bep.close()
     await karel.close()
+
+    # ---- (j) server physics: blocks and a y axis ----------------------
+    # Since 2026-12-26 Axon compiles the map's `objects`
+    # into collision boxes and runs the same physics the
+    # Subworlds client predicts with: gravity, jumping via
+    # the intent's jump flag, landing on block tops. The
+    # fixture world carries a wall box at x=15 (z -3..3), a
+    # 1.2 m crate at (20, -10), a sphere at (28, -25) and a
+    # mesh cube at (24, 25), all clear of the older paths.
+    # cas watches from a vantage point within the 30 m
+    # nearby radius of everything below.
+    henk = Client("henk")
+    cas = Client("cas")
+    val = Client("val")
+    val_token = fixtures["val_userid_token"]
+    for client, token in ((henk, henk_token), (cas, cas_token)):
+        await client.connect()
+        await client.hello(apikey, token)
+        w = await client.wait_for(WELCOME, timeout=10)
+        client.participant = json.loads(w.decode())["participant"] if w else None
+    await move_to(cas, henk, (12.0, -2.0))
+
+    # spawn settling: val's resolve spawn hangs at y=4;
+    # the observer must first see her up there, then on
+    # the ground at the spawn's x/z.
+    await val.connect()
+    await val.hello(apikey, val_token)
+    w = await val.wait_for(WELCOME, timeout=10)
+    val.participant = json.loads(w.decode())["participant"] if w else None
+    high = -1.0
+    vpos = None
+    start = time.time()
+    while time.time() - start < 5.0:
+        st = cas.states().get(val.participant)
+        if st:
+            if time.time() - start < 2.0:
+                high = max(high, st[1])
+            vpos = st
+        await asyncio.sleep(0.03)
+    ok = (high > 3.0 and vpos and abs(vpos[1]) < 0.06
+          and abs(vpos[0] - 30.0) < 0.7 and abs(vpos[2] - 20.0) < 0.7)
+    report("(j) spawn at y=4 settles under gravity, seen by an observer", bool(ok),
+           f"high={high:.2f} settled={vpos}")
+    await val.close()
+
+    # wall stop: run east through the door gap into the
+    # physwall block; the body must rest at its west face
+    # (x = 14.8 - 0.3 = 14.5), not pass through.
+    await move_to(henk, cas, (0.0, 0.0))
+    for _ in range(40):
+        await henk.send(MOVEMENT, move_payload(0, 1, math.pi / 2, 2))
+        await asyncio.sleep(0.15)
+    await henk.send(MOVEMENT, move_payload(0, 0, 0.0, 0))
+    await asyncio.sleep(0.8)
+    hpos = cas.states().get(henk.participant)
+    ok = hpos and 13.5 < hpos[0] < 14.65 and abs(hpos[2]) < 1.5 and abs(hpos[1]) < 0.06
+    report("(j) block wall stops the runner at its face", bool(ok), f"henk={hpos}")
+
+    # crate: slide south along the wall, approach the
+    # crate's south face, then jump against it until the
+    # observer sees him land on top (py = 1.2).
+    await move_to(henk, cas, (14.5, -6.0))
+    await move_to(henk, cas, (20.0, -8.55))
+    landed = False
+    start = time.time()
+    while time.time() - start < 8.0:
+        st = cas.states().get(henk.participant)
+        if st and st[1] > 1.0:
+            landed = True
+            break
+        if st:
+            heading = math.atan2(20.0 - st[0], st[2] + 10.0)
+        else:
+            heading = 0.0
+        await henk.send(MOVEMENT, move_payload(0, 1, heading, 2, jump=True))
+        await asyncio.sleep(0.2)
+    for _ in range(3):
+        await henk.send(MOVEMENT, move_payload(0, 0, 0.0, 0))
+        await asyncio.sleep(0.05)
+    await asyncio.sleep(1.2)
+    hpos = cas.states().get(henk.participant)
+    ok = (landed and hpos and abs(hpos[1] - 1.2) < 0.2
+          and abs(hpos[0] - 20.0) < 1.3 and abs(hpos[2] + 10.0) < 1.3)
+    report("(j) jump onto the crate: observer receives the block-top height", bool(ok),
+           f"henk={hpos}")
+
+    # falling off: walk south off the crate's edge; the
+    # height must return to the ground.
+    await move_to(henk, cas, (20.0, -13.5), timeout=20)
+    await asyncio.sleep(0.5)
+    hpos = cas.states().get(henk.participant)
+    ok = hpos and abs(hpos[1]) < 0.06
+    report("(j) walking off the edge falls back to the ground", bool(ok), f"henk={hpos}")
+
+    # jump apex: one flagged intent from standstill; the
+    # sampled heights must peak in the physics band
+    # (v^2/2g = 1.33 m, sampled coarsely).
+    await henk.send(MOVEMENT, move_payload(0, 0, 0.0, 1, jump=True))
+    peak = 0.0
+    start = time.time()
+    while time.time() - start < 1.5:
+        st = cas.states().get(henk.participant)
+        if st:
+            peak = max(peak, st[1])
+        await asyncio.sleep(0.03)
+    hpos = cas.states().get(henk.participant)
+    ok = 1.05 <= peak <= 1.55 and hpos and abs(hpos[1]) < 0.06
+    report("(j) one jump flag -> one arc, apex in the 1.2-1.45 m band", bool(ok),
+           f"peak={peak:.2f} settled={hpos}")
+
+    # sphere: the ball blocks by its radius box; the
+    # runner rests ~1.3 m from its centre.
+    await move_to(henk, cas, (28.0, -25.0), timeout=12)
+    await henk.send(MOVEMENT, move_payload(0, 0, 0.0, 0))
+    await asyncio.sleep(0.8)
+    hpos = cas.states().get(henk.participant)
+    dist = math.hypot(hpos[0] - 28.0, hpos[2] + 25.0) if hpos else -1
+    ok = hpos and 1.0 <= dist <= 1.75 and abs(hpos[1]) < 0.06
+    report("(j) sphere blocks by its radius box", bool(ok), f"henk={hpos} dist={dist:.2f}")
+
+    await henk.close()
+    await cas.close()
 
     failed = [n for (n, ok) in results if not ok]
     print(f"\n{len(results) - len(failed)}/{len(results)} passed")

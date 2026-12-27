@@ -15,6 +15,7 @@
 #include "buspackage.h"
 #include "wssession.h"
 #include "map.h"
+#include "physics.h"
 
 #define REALITY_MAXPARTICIPANTS 128
 #define REALITY_TICKSECONDS 0.1f
@@ -49,6 +50,10 @@ typedef struct reality
   int participantcount;
   uint32_t nextparticipant;
   double lasttick;
+  /* Scratch for the tick's conversion of the map's
+     block AABBs into physics boxes, grown on demand. */
+  PHYSICSBOX *tickboxes;
+  int tickboxcapacity;
 } REALITY;
 
 REALITY *REALITY_CREATE(long long worldid);
@@ -61,8 +66,10 @@ WSSESSION *REALITY_FINDBYPARTICIPANT(REALITY *v, uint32_t participant);
    spawn when the API gave one, else the map spawn for the
    participant kind, else the bounds centre. */
 void REALITY_SPAWN(REALITY *v, WSSESSION *session, BOOL resolvehas, float x, float y, float z, float heading);
-/* One 10 Hz simulation step: integrate intent, collide,
-   recompute rooms. Sending updates is the caller's work. */
+/* One 10 Hz simulation step: integrate intent, collide
+   with the geometry and the blocks, run the y physics
+   (gravity, jumping, landing), recompute rooms. Sending
+   updates is the caller's work. */
 void REALITY_TICK(REALITY *v, float dt);
 float REALITY_DISTANCE(REALITY *v, WSSESSION *a, WSSESSION *b);
 /* Hearing set physics (design 7.3): same room (or both

@@ -75,8 +75,17 @@ clone = rpc("clonecreate", {"name": "Kloon Karel", "voiceid": "karel-voice",
                             "consentcloud": "ownhardwareonly"})
 cloneid = clone["clone"]["id"]
 
+# A second clone whose name keys the high spawn in the
+# geometry below: the API's per-clone spawn choice lands
+# her at (30, 4, 20), so the physics tests can watch a
+# spawn settle under gravity.
+val = rpc("clonecreate", {"name": "Val", "voiceid": "val-voice",
+                          "voicesampleref": "voices/val.wav",
+                          "consentcloud": "ownhardwareonly"})
+valid = val["clone"]["id"]
+
 worldid = rpc("worldcreate", {"name": "Testhuis"})["world"]["id"]
-for target in [users["Henk Human"], users["Bep"], users["Cas"], cloneid]:
+for target in [users["Henk Human"], users["Bep"], users["Cas"], cloneid, valid]:
     rpc("worldmemberadd", {"worldid": worldid, "userid": target, "role": "member"})
 
 GEOMETRY = {
@@ -104,6 +113,21 @@ GEOMETRY = {
     "spawns": [
         {"key": "entry", "kind": "default", "x": -5, "y": 0, "z": 12, "heading": 3.14159, "floor": "ground"},
         {"key": "clonehome", "kind": "clone", "x": -5, "y": 0, "z": 0, "heading": 1.5708, "floor": "ground"},
+        {"key": "Val", "kind": "clone", "x": 30, "y": 4, "z": 20, "heading": 0, "floor": "ground"},
+    ],
+    # The scene half (since 2026-12-26 Axon compiles these
+    # into collision boxes too). Placed clear of every path
+    # the older sections walk: a wall, a jumpable crate, a
+    # sphere and a mesh cube, all in the open east half.
+    "objects": [
+        {"id": "physwall", "type": "box", "position": [15, 1.5, 0], "size": [0.4, 3, 6]},
+        {"id": "crate", "type": "box", "position": [20, 0.6, -10], "size": [2, 1.2, 2]},
+        {"id": "physball", "type": "sphere", "position": [28, 1, -25], "size": [1]},
+        {"id": "physcube", "type": "mesh", "position": [24, 0.5, 25],
+         "vertices": [-0.5, -0.5, -0.5, 0.5, -0.5, -0.5, 0.5, 0.5, -0.5, -0.5, 0.5, -0.5,
+                      -0.5, -0.5, 0.5, 0.5, -0.5, 0.5, 0.5, 0.5, 0.5, -0.5, 0.5, 0.5],
+         "indices": [0, 1, 2, 0, 2, 3, 4, 6, 5, 4, 7, 6, 0, 4, 5, 0, 5, 1,
+                     3, 2, 6, 3, 6, 7, 0, 3, 7, 0, 7, 4, 1, 5, 6, 1, 6, 2]},
     ],
 }
 print("put draft:", rest("PUT", f"/v1/worlds/{worldid}/map/draft",
@@ -112,13 +136,13 @@ print("publish:", rest("POST", f"/v1/worlds/{worldid}/map/publish", "{}"))
 
 tokens = {}
 for label, target in [("human", users["Henk Human"]), ("bep", users["Bep"]),
-                      ("cas", users["Cas"]), ("clone", cloneid)]:
+                      ("cas", users["Cas"]), ("clone", cloneid), ("val", valid)]:
     tokens[label] = rpc("useridissue", {"targetid": target})["userid"]
 
 print(f"""
 Fixture rows created. One direct-SQL step remains (see docstring):
 
-  UPDATE users SET worldid = {worldid} WHERE id IN ({users['Henk Human']}, {users['Bep']}, {users['Cas']}, {cloneid});
+  UPDATE users SET worldid = {worldid} WHERE id IN ({users['Henk Human']}, {users['Bep']}, {users['Cas']}, {cloneid}, {valid});
 """)
 
 fixtures = {
@@ -132,6 +156,8 @@ fixtures = {
     "bep_userid_token": tokens["bep"],
     "cas_dbid": users["Cas"],
     "cas_userid_token": tokens["cas"],
+    "val_dbid": valid,
+    "val_userid_token": tokens["val"],
 }
 with open("/tmp/apitest/fixtures.json", "w") as f:
     json.dump(fixtures, f, indent=1)

@@ -18,8 +18,17 @@
 #define MAP_MAXDOORS 1024
 #define MAP_MAXZONES 256
 #define MAP_MAXSPAWNS 128
+#define MAP_MAXBLOCKS 4096
 #define MAP_MAXPOINTS 256
 #define MAP_CELLSIZE 2.0f
+
+/* Mesh validation caps for the objects array: the same
+   numbers the Subworlds client validates with
+   (WORLDMAP_MESHMAXVERTICES / WORLDMAP_MESHMAXINDICES
+   in its worldmap.h), so a mesh one side skips is a
+   mesh the other side skips too. */
+#define MAP_MESHMAXVERTICES 8192
+#define MAP_MESHMAXINDICES 24576
 
 #define MAP_AUDIO_HARD 0
 #define MAP_AUDIO_SOFT 1
@@ -88,12 +97,34 @@ typedef struct
   char kind[16];
 } MAPSPAWN;
 
+/* One collision box from the document's `objects` array
+   (the scene half the Subworlds client draws as smart
+   blocks), compiled to an AABB at its static map
+   position: a box block exactly (centre + full extents),
+   a sphere by its radius box, a mesh by the bounding
+   box of its own vertices. Axon runs no scripts, so a
+   scripted block's offset is never applied here - the
+   block collides where the map puts it. The parse
+   mirrors the client's worldmap.c rules, including
+   skipping a bad entry instead of failing the map. */
+typedef struct
+{
+  char id[64];
+  float minx, miny, minz;
+  float maxx, maxy, maxz;
+} MAPBLOCK;
+
 /* One compiled map version (design 7.6): the world's
    presence/audio geometry from the Yvonta API, compiled to
    flat arrays plus a uniform spatial grid over the XZ bounds
    indexing rooms and walls by the cells their AABB touches.
    Room indices here are 0-based; on the wire and in the
-   reality, room 0 means outdoors, so wire room = index + 1. */
+   reality, room 0 means outdoors, so wire room = index + 1.
+   Since 2026-12-26 the document's `objects` array is
+   compiled too (blocks, above), and groundy carries the
+   world floor the physics stands participants on: the
+   lowest `floors` y when the document names floors, else
+   the bounds minimum y. */
 typedef struct
 {
   long long worldid;
@@ -101,6 +132,7 @@ typedef struct
   char hash[65];
   float boundsminx, boundsminy, boundsminz;
   float boundsmaxx, boundsmaxy, boundsmaxz;
+  float groundy;
   MAPROOM *rooms;
   int roomcount;
   MAPWALL *walls;
@@ -111,6 +143,8 @@ typedef struct
   int zonecount;
   MAPSPAWN *spawns;
   int spawncount;
+  MAPBLOCK *blocks;
+  int blockcount;
   int gridx;
   int gridz;
   int *gridroomstart;

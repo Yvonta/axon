@@ -234,6 +234,7 @@ void MAP_DESTROY(MAP *v)
   free(v->doors);
   free(v->zones);
   free(v->spawns);
+  free(v->blocks);
   free(v->gridroomstart);
   free(v->gridroomitems);
   free(v->gridwallstart);
@@ -335,6 +336,186 @@ static BOOL MAP_BUILDGRID(MAP *v, int itemcount, const float *aabbs, int **outst
   return TRUE;
 }
 
+/* One flat JSON number array of a mesh (vertices,
+   normals, uvs, indices): an array whose element count
+   sits between mincount and maxcount and whose every
+   element is a finite number. The same acceptance the
+   Subworlds client's WORLDMAP_FLOATARRAY applies, so a
+   mesh one side skips is a mesh the other side skips. */
+static BOOL MAP_MESHARRAYOK(cJSON *item, int mincount, int maxcount)
+{
+  if(!item || !cJSON_IsArray(item))
+  {
+    return FALSE;
+  }
+  int count = cJSON_GetArraySize(item);
+  if(count < mincount || count > maxcount)
+  {
+    return FALSE;
+  }
+  for(int i = 0; i < count; i++)
+  {
+    cJSON *part = cJSON_GetArrayItem(item, i);
+    if(!part || !cJSON_IsNumber(part) || !isfinite(part->valuedouble))
+    {
+      return FALSE;
+    }
+  }
+  return TRUE;
+}
+
+/* Compile one `objects` entry into its collision AABB.
+   Mirrors the client's WORLDMAP_PARSEBLOCK acceptance:
+   a non-empty string id, a known type (box, sphere,
+   mesh), a finite position; a box needs a finite size
+   (full extents around the centre), a sphere a size
+   array whose first number is the radius, a mesh valid
+   vertices/indices (and valid normals/uvs when present)
+   under the same caps - its AABB is the bounding box of
+   its own vertices around the position, never the
+   optional `size`. Rotation is visual only in the
+   client and is ignored here exactly as the client's
+   own collider builder ignores it. Returns FALSE for a
+   bad entry; the caller skips it and keeps the map. */
+static BOOL MAP_PARSEOBJECT(cJSON *entry, MAPBLOCK *block)
+{
+  if(!entry || !cJSON_IsObject(entry))
+  {
+    return FALSE;
+  }
+  cJSON *id = cJSON_GetObjectItemCaseSensitive(entry, "id");
+  cJSON *type = cJSON_GetObjectItemCaseSensitive(entry, "type");
+  if(!id || !cJSON_IsString(id) || !id->valuestring || !id->valuestring[0])
+  {
+    return FALSE;
+  }
+  if(!type || !cJSON_IsString(type) || !type->valuestring)
+  {
+    return FALSE;
+  }
+
+  float px, py, pz;
+  if(!MAP_GETVEC3(cJSON_GetObjectItemCaseSensitive(entry, "position"), &px, &py, &pz))
+  {
+    return FALSE;
+  }
+  snprintf(block->id, sizeof(block->id), "%s", id->valuestring);
+
+  if(strcmp(type->valuestring, "box") == 0)
+  {
+    float sx, sy, sz;
+    if(!MAP_GETVEC3(cJSON_GetObjectItemCaseSensitive(entry, "size"), &sx, &sy, &sz))
+    {
+      return FALSE;
+    }
+    block->minx = px - sx * 0.5f;
+    block->miny = py - sy * 0.5f;
+    block->minz = pz - sz * 0.5f;
+    block->maxx = px + sx * 0.5f;
+    block->maxy = py + sy * 0.5f;
+    block->maxz = pz + sz * 0.5f;
+    return TRUE;
+  }
+
+  if(strcmp(type->valuestring, "sphere") == 0)
+  {
+    cJSON *size = cJSON_GetObjectItemCaseSensitive(entry, "size");
+    if(!size || !cJSON_IsArray(size) || cJSON_GetArraySize(size) < 1)
+    {
+      return FALSE;
+    }
+    cJSON *first = cJSON_GetArrayItem(size, 0);
+    if(!first || !cJSON_IsNumber(first) || !isfinite(first->valuedouble))
+    {
+      return FALSE;
+    }
+    float radius = (float)first->valuedouble;
+    block->minx = px - radius;
+    block->miny = py - radius;
+    block->minz = pz - radius;
+    block->maxx = px + radius;
+    block->maxy = py + radius;
+    block->maxz = pz + radius;
+    return TRUE;
+  }
+
+  if(strcmp(type->valuestring, "mesh") == 0)
+  {
+    cJSON *vertices = cJSON_GetObjectItemCaseSensitive(entry, "vertices");
+    if(!MAP_MESHARRAYOK(vertices, 3, MAP_MESHMAXVERTICES * 3))
+    {
+      return FALSE;
+    }
+    int floatcount = cJSON_GetArraySize(vertices);
+    if(floatcount % 3 != 0)
+    {
+      return FALSE;
+    }
+    int vertexcount = floatcount / 3;
+
+    cJSON *indices = cJSON_GetObjectItemCaseSensitive(entry, "indices");
+    if(!MAP_MESHARRAYOK(indices, 3, MAP_MESHMAXINDICES))
+    {
+      return FALSE;
+    }
+    int indexcount = cJSON_GetArraySize(indices);
+    if(indexcount % 3 != 0)
+    {
+      return FALSE;
+    }
+    for(int i = 0; i < indexcount; i++)
+    {
+      double value = cJSON_GetArrayItem(indices, i)->valuedouble;
+      if(value < 0.0 || value != (double)(long long)value || value >= (double)vertexcount)
+      {
+        return FALSE; /* an index must name an existing vertex, exactly */
+      }
+    }
+    cJSON *normals = cJSON_GetObjectItemCaseSensitive(entry, "normals");
+    if(normals && !MAP_MESHARRAYOK(normals, vertexcount * 3, vertexcount * 3))
+    {
+      return FALSE;
+    }
+    cJSON *uvs = cJSON_GetObjectItemCaseSensitive(entry, "uvs");
+    if(uvs && !MAP_MESHARRAYOK(uvs, vertexcount * 2, vertexcount * 2))
+    {
+      return FALSE;
+    }
+
+    float minx = 0, miny = 0, minz = 0, maxx = 0, maxy = 0, maxz = 0;
+    for(int i = 0; i < vertexcount; i++)
+    {
+      float vx = (float)cJSON_GetArrayItem(vertices, i * 3)->valuedouble;
+      float vy = (float)cJSON_GetArrayItem(vertices, i * 3 + 1)->valuedouble;
+      float vz = (float)cJSON_GetArrayItem(vertices, i * 3 + 2)->valuedouble;
+      if(i == 0)
+      {
+        minx = maxx = vx;
+        miny = maxy = vy;
+        minz = maxz = vz;
+      }
+      else
+      {
+        if(vx < minx) minx = vx;
+        if(vx > maxx) maxx = vx;
+        if(vy < miny) miny = vy;
+        if(vy > maxy) maxy = vy;
+        if(vz < minz) minz = vz;
+        if(vz > maxz) maxz = vz;
+      }
+    }
+    block->minx = px + minx;
+    block->miny = py + miny;
+    block->minz = pz + minz;
+    block->maxx = px + maxx;
+    block->maxy = py + maxy;
+    block->maxz = pz + maxz;
+    return TRUE;
+  }
+
+  return FALSE; /* a future shape neither side can place yet */
+}
+
 BOOL MAP_LOADJSON(MAP *v, const char *json, long long worldid, long long version, const char *hash)
 {
   if(!v || !json)
@@ -355,7 +536,8 @@ BOOL MAP_LOADJSON(MAP *v, const char *json, long long worldid, long long version
   MAPDOOR *doors = NULL;
   MAPZONE *zones = NULL;
   MAPSPAWN *spawns = NULL;
-  int roomcount = 0, wallcount = 0, doorcount = 0, zonecount = 0, spawncount = 0;
+  MAPBLOCK *blocks = NULL;
+  int roomcount = 0, wallcount = 0, doorcount = 0, zonecount = 0, spawncount = 0, blockcount = 0;
 
   cJSON *format = cJSON_GetObjectItemCaseSensitive(root, "format");
   if(!format || !cJSON_IsNumber(format) || format->valueint != 1)
@@ -376,6 +558,27 @@ BOOL MAP_LOADJSON(MAP *v, const char *json, long long worldid, long long version
   {
     E("map: geometry bounds are invalid (world %lld)", worldid);
     goto done;
+  }
+
+  /* The world floor the physics stands participants on:
+     the lowest `floors` y when the document names floors,
+     else the bounds minimum y. Real maps carry one floor
+     at the bounds minimum, which is also the y = 0 plane
+     the Subworlds client's own physics assumes. */
+  float groundy = v->boundsminy;
+  cJSON *floorsjson = cJSON_GetObjectItemCaseSensitive(root, "floors");
+  if(floorsjson && cJSON_IsArray(floorsjson))
+  {
+    cJSON *floorjson = NULL;
+    cJSON_ArrayForEach(floorjson, floorsjson)
+    {
+      cJSON *yitem = cJSON_GetObjectItemCaseSensitive(floorjson, "y");
+      if(yitem && cJSON_IsNumber(yitem) && isfinite(yitem->valuedouble)
+         && (float)yitem->valuedouble < groundy)
+      {
+        groundy = (float)yitem->valuedouble;
+      }
+    }
   }
 
   cJSON *roomsjson = cJSON_GetObjectItemCaseSensitive(root, "rooms");
@@ -569,12 +772,63 @@ BOOL MAP_LOADJSON(MAP *v, const char *json, long long worldid, long long version
     }
   }
 
+  /* The scene half: the document's `objects` array, the
+     blocks the Subworlds client draws. Axon only needs
+     their collision boxes. Unlike the geometry sections
+     above, a bad entry never fails the load - the parse
+     mirrors the client's skip-on-bad-entry rule, because
+     the geometry half is authoritative here and must not
+     die over a scene entry neither side can place. */
+  cJSON *objectsjson = cJSON_GetObjectItemCaseSensitive(root, "objects");
+  if(objectsjson)
+  {
+    if(!cJSON_IsArray(objectsjson))
+    {
+      E("map: objects is not an array, ignored (world %lld)", worldid);
+    }
+    else
+    {
+      int entries = cJSON_GetArraySize(objectsjson);
+      if(entries > MAP_MAXBLOCKS)
+      {
+        E("map: %d objects over the %d cap, the rest is ignored (world %lld)",
+          entries, MAP_MAXBLOCKS, worldid);
+        entries = MAP_MAXBLOCKS;
+      }
+      blocks = malloc(sizeof(MAPBLOCK) * (entries > 0 ? entries : 1));
+      if(!blocks)
+      {
+        goto done;
+      }
+      memset(blocks, 0, sizeof(MAPBLOCK) * (entries > 0 ? entries : 1));
+      for(int i = 0; i < entries; i++)
+      {
+        cJSON *entry = cJSON_GetArrayItem(objectsjson, i);
+        if(MAP_PARSEOBJECT(entry, &blocks[blockcount]))
+        {
+          blockcount++;
+        }
+        else
+        {
+          const char *idtext = "?";
+          cJSON *iditem = entry ? cJSON_GetObjectItemCaseSensitive(entry, "id") : NULL;
+          if(iditem && cJSON_IsString(iditem) && iditem->valuestring)
+          {
+            idtext = iditem->valuestring;
+          }
+          E("map: object '%s' skipped (unknown type or missing fields)", idtext);
+        }
+      }
+    }
+  }
+
   v->worldid = worldid;
   v->version = version;
   if(hash)
   {
     snprintf(v->hash, sizeof(v->hash), "%s", hash);
   }
+  v->groundy = groundy;
   v->rooms = rooms;
   v->roomcount = roomcount;
   v->walls = walls;
@@ -585,11 +839,14 @@ BOOL MAP_LOADJSON(MAP *v, const char *json, long long worldid, long long version
   v->zonecount = zonecount;
   v->spawns = spawns;
   v->spawncount = spawncount;
+  v->blocks = blocks;
+  v->blockcount = blockcount;
   rooms = NULL;
   walls = NULL;
   doors = NULL;
   zones = NULL;
   spawns = NULL;
+  blocks = NULL;
 
   /* Spatial grid over the XZ bounds (design 7.6: 2 m cells). */
   v->gridx = (int)((v->boundsmaxx - v->boundsminx) / MAP_CELLSIZE) + 1;
@@ -647,6 +904,7 @@ done:
     free(doors);
     free(zones);
     free(spawns);
+    free(blocks);
     if(v->rooms && v->roomcount == 0)
     {
       v->rooms = NULL;

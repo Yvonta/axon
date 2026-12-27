@@ -58,12 +58,21 @@ typedef struct wssession
   float heading;
   float vx;
   float vz;
+  /* Vertical physics state (2026-12-26): py is the body's
+     feet; vy and onground are the physics module's state
+     for it, integrated in REALITY_TICK. */
+  float vy;
+  BOOL onground;
   float speed;
   float acceleration;
   float inputx;
   float inputz;
   float inputheading;
   uint8_t inputstate;
+  /* Jump flag from the latest movement intent
+     (BUSPACKAGEINPUTFLAG_JUMP): set on receipt, consumed
+     and cleared by the next reality tick. */
+  BOOL inputjump;
   uint8_t state;
   int roomindex; /* -1 = outdoors/no room */
 

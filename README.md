@@ -105,7 +105,14 @@ Types: `1` chat/text, `2` PCM (16000 Hz mono s16), `3` endstream,
   requested state). Axon integrates authoritatively at 10 Hz with
   speed/acceleration caps, map collision and room derivation, and
   sends nearby updates (type 4, `BUSPACKAGEMOVESTATE` entries,
-  nearest-first, 30 m radius) when they change.
+  nearest-first, 30 m radius) when they change. Since 2026-12-26
+  the intent also carries a **jump flag** — bit 0 of
+  `reserved[0]` (`BUSPACKAGEINPUTFLAG_JUMP`) — and Axon runs full
+  y physics; see "Server-side physics" below. The flag is
+  backward compatible both ways: senders that predate it zero
+  `reserved` (their participants simply never jump), receivers
+  that predate it ignore the byte, and validation never
+  inspected `reserved`.
 - **Voice**: PCM is relayed per speaker (never mixed), with a fixed
   8-byte speaker header (`participant`, `sequence`) and per-recipient
   distance gain `clamp(1/(1+d), 0, 1)`. Hearing set: same room (or both
@@ -170,6 +177,61 @@ Cortex, there is nothing queued yet to flush; the sentence is
 then paced out when it arrives. That window existed before this
 change too (the burst simply arrived whole) and is unchanged.
 
+### Server-side physics (2026-12-26)
+
+Until this step Axon's movement was flat: the tick integrated
+intent in 2D against the map's geometry half (bounds, wall
+segments), and a participant's height `py` was set once at spawn
+and never changed — so the Subworlds client's local physics
+(step 8: gravity, jumping, standing on blocks) was a prediction
+nobody else could see. Other participants saw you at spawn
+height, walking through blocks. Now Axon runs the same physics
+as the client, so the broadcast position *is* the stepped-on,
+jumped, landed position:
+
+- **Axon learns the blocks.** `MAP_LOADJSON` also compiles the
+  document's `objects` array — the scene half it already
+  received from the API but never parsed — into AABB colliders:
+  a box block exactly, a sphere by its radius box, a mesh by the
+  bounding box of its own vertices. The acceptance rules mirror
+  the client's `worldmap.c` (same mesh caps, same
+  skip-on-bad-entry logging), so a block one side skips is a
+  block the other side skips. The world floor is the lowest
+  `floors` y, else the bounds minimum.
+- **The tick runs a body.** `src/physics.c` is a port of the
+  Subworlds client's physics module — same resolver, same
+  constants (half extent 0.3 m, height 1.8 m, gravity 24 m/s²,
+  jump velocity 8 m/s, step-up 0.5 m, fall cap 40 m/s). The two
+  copies must stay numerically identical. Per tick the geometry
+  collision (`MAP_COLLIDE`) corrects the wished displacement
+  first, exactly as before; the physics step then resolves what
+  is left against the blocks and runs the whole y axis: gravity,
+  landing on floors and block tops, stepping up, head-bonks,
+  push-out. A spawn's `py` starts at the spawn's y and settles
+  under gravity — a spawn above the ground falls until it
+  lands. Room derivation now reads the settled height.
+- **Jumping rides the intent.** The client latches a Space
+  press and sets the jump flag in the next intent it sends;
+  Axon latches it on the session until the tick consumes it
+  (a following intent without the flag cannot clear a press
+  the tick has not seen). Clones jump the same way if their
+  Brains ever sets the flag — Brains zeroes `reserved` today,
+  so clones simply never jump, through the same code path.
+- **Hearing distance is 3D — deliberately.** `REALITY_DISTANCE`
+  always included `dy`; it was zero in practice while `py` was
+  frozen. It stays 3D, so now that height moves, the hearing
+  and nearby radii hear it too: someone on a roof is genuinely
+  further from the street than his x/z twin on the ground. No
+  separate 2D hearing distance was introduced.
+
+One divergence remains, by design: **scripted blocks**. A
+script's offset lives in the client's QuickJS runtime, and Axon
+runs no scripts — so Axon collides against a block's static map
+position, while the client sees (and is pushed by) the sliding
+door. Everything static agrees; the door is the one thing the
+two sides can still disagree about, until server-side scripts
+exist.
+
 All client input is validated server-side (frame magic/version,
 per-type payload rules, finite movement floats); violations are
 counted and repeat offenders are disconnected. Credentials are never
@@ -182,7 +244,8 @@ logged.
 | `buspackage` | wire format + validation |
 | `websocketserver`, `wssession`, `wssessionmanager`, `packagering` | WebSocket transport, per-session send rings with drop policy |
 | `yvontaapi` | gateway client to the Yvonta API (resolve, map fetch, usage reports) on a worker thread |
-| `map` | world map geometry: compile, rooms/walls/doors/zones, collision, canonical SHA-256 |
+| `map` | world map geometry: compile, rooms/walls/doors/zones, the `objects` array as block colliders, collision, canonical SHA-256 |
+| `physics` | a participant's body: gravity, jumping and AABB collision — the server twin of the Subworlds client's physics module |
 | `reality` | one live world: authoritative movement, nearby and hearing sets |
 | `speech` | shared STT/TTS direction via Cortex on a worker thread |
 | `app` | protocol dispatch and orchestration |
@@ -201,7 +264,12 @@ section (i) has the mock Cortex answer a `PACE<seconds>:` text with
 that many seconds of ramp PCM whose 20 ms chunks carry their own
 index, and asserts realtime chunk spacing, speaking/endstream
 bracketing, per-listener gains, mid-sentence joins and the
-barge-in flush). The suite talks to a Yvonta
+barge-in flush; section (j) covers the server physics — the
+fixture world gained a wall block, a crate, a sphere and a mesh
+cube, and asserts a spawn settling from y=4, a runner stopped at
+a block's face, a jump landing on the crate top with the height
+received by an observer, falling off the edge, the jump apex
+band, and the sphere's radius-box stop). The suite talks to a Yvonta
 API on 127.0.0.1:18080 — the real C API when it is already running
 there, otherwise `tests/fakeapi.py`, a stand-in with the same
 resolve/geometry shapes (the full stack needs MariaDB; the original

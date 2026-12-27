@@ -44,6 +44,14 @@ USERS = {
         "voiceid": "karel-voice", "voicesampleref": "voices/karel.wav",
         "consentcloud": "ownhardwareonly",
     },
+    # Val spawns at y=4 in open air: the physics section (j)
+    # watches her fall and settle on the ground.
+    "val-token-0123456789abcdef0": {
+        "id": 6, "type": "clone", "name": "Val",
+        "spawn": {"x": 30, "y": 4, "z": 20, "heading": 0},
+        "voiceid": "val-voice", "voicesampleref": "voices/val.wav",
+        "consentcloud": "ownhardwareonly",
+    },
 }
 
 # The fixture world geometry, identical to seed_fixtures.py.
@@ -72,6 +80,21 @@ GEOMETRY = {
     "spawns": [
         {"key": "entry", "kind": "default", "x": -5, "y": 0, "z": 12, "heading": 3.14159, "floor": "ground"},
         {"key": "clonehome", "kind": "clone", "x": -5, "y": 0, "z": 0, "heading": 1.5708, "floor": "ground"},
+        {"key": "Val", "kind": "clone", "x": 30, "y": 4, "z": 20, "heading": 0, "floor": "ground"},
+    ],
+    # The scene half (since 2026-12-26 Axon compiles these
+    # into collision boxes too). Placed clear of every path
+    # the older sections walk: a wall, a jumpable crate, a
+    # sphere and a mesh cube, all in the open east half.
+    "objects": [
+        {"id": "physwall", "type": "box", "position": [15, 1.5, 0], "size": [0.4, 3, 6]},
+        {"id": "crate", "type": "box", "position": [20, 0.6, -10], "size": [2, 1.2, 2]},
+        {"id": "physball", "type": "sphere", "position": [28, 1, -25], "size": [1]},
+        {"id": "physcube", "type": "mesh", "position": [24, 0.5, 25],
+         "vertices": [-0.5, -0.5, -0.5, 0.5, -0.5, -0.5, 0.5, 0.5, -0.5, -0.5, 0.5, -0.5,
+                      -0.5, -0.5, 0.5, 0.5, -0.5, 0.5, 0.5, 0.5, 0.5, -0.5, 0.5, 0.5],
+         "indices": [0, 1, 2, 0, 2, 3, 4, 6, 5, 4, 7, 6, 0, 4, 5, 0, 5, 1,
+                     3, 2, 6, 3, 6, 7, 0, 3, 7, 0, 7, 4, 1, 5, 6, 1, 6, 2]},
     ],
 }
 
@@ -86,6 +109,8 @@ FIXTURES = {
     "bep_userid_token": "bep-token-0123456789abcdef0",
     "cas_dbid": 4,
     "cas_userid_token": "cas-token-0123456789abcdef0",
+    "val_dbid": 6,
+    "val_userid_token": "val-token-0123456789abcdef0",
 }
 
 

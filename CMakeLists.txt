@@ -36,6 +36,7 @@ add_executable(axon
   src/yvontaapi.c
   src/speech.c
   src/map.c
+  src/physics.c
   src/reality.c
 )
 

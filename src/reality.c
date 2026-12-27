@@ -27,6 +27,7 @@ void REALITY_DESTROY(REALITY *v)
     MAP_DESTROY(v->map);
     v->map = NULL;
   }
+  free(v->tickboxes);
   free(v);
 }
 
@@ -147,6 +148,12 @@ void REALITY_SPAWN(REALITY *v, WSSESSION *session, BOOL resolvehas, float x, flo
   session->inputheading = sheading;
   session->vx = 0;
   session->vz = 0;
+  /* At rest in the air: the first ticks settle the body
+     onto whatever is under the spawn - the floor, or a
+     block top when the spawn hangs over scenery. */
+  session->vy = 0;
+  session->onground = FALSE;
+  session->inputjump = FALSE;
   session->speed = 0;
   session->acceleration = 0;
   session->roomindex = v->map ? MAP_ROOMAT(v->map, sx, sy, sz) : -1;
@@ -159,6 +166,41 @@ void REALITY_TICK(REALITY *v, float dt)
     return;
   }
 
+  /* The tick's collision boxes: the map's blocks at
+     their static positions, converted once for every
+     participant. Scripted blocks stand where the map
+     puts them - Axon runs no scripts, so the offset a
+     script drives in the client (the sliding door) is
+     the one divergence that remains. */
+  int boxcount = 0;
+  if(v->map && v->map->blockcount > 0)
+  {
+    if(v->tickboxcapacity < v->map->blockcount)
+    {
+      PHYSICSBOX *grown = realloc(v->tickboxes, sizeof(PHYSICSBOX) * (size_t)v->map->blockcount);
+      if(grown)
+      {
+        v->tickboxes = grown;
+        v->tickboxcapacity = v->map->blockcount;
+      }
+    }
+    if(v->tickboxes && v->tickboxcapacity >= v->map->blockcount)
+    {
+      for(int i = 0; i < v->map->blockcount; i++)
+      {
+        MAPBLOCK *block = &v->map->blocks[i];
+        v->tickboxes[i].minx = block->minx;
+        v->tickboxes[i].miny = block->miny;
+        v->tickboxes[i].minz = block->minz;
+        v->tickboxes[i].maxx = block->maxx;
+        v->tickboxes[i].maxy = block->maxy;
+        v->tickboxes[i].maxz = block->maxz;
+      }
+      boxcount = v->map->blockcount;
+    }
+  }
+  float floory = v->map ? v->map->groundy : 0.0f;
+
   for(int i = 0; i < v->participantcount; i++)
   {
     WSSESSION *session = v->participants[i];
@@ -166,6 +208,7 @@ void REALITY_TICK(REALITY *v, float dt)
     {
       session->inputx = 0;
       session->inputz = 0;
+      session->inputjump = FALSE;
     }
 
     /* Intent -> target velocity. Heading 0 faces -z,
@@ -217,25 +260,53 @@ void REALITY_TICK(REALITY *v, float dt)
 
     float fromx = session->px;
     float fromz = session->pz;
-    float tox = session->px + session->vx * dt;
-    float toz = session->pz + session->vz * dt;
+    float wishx = session->vx * dt;
+    float wishz = session->vz * dt;
 
+    /* The geometry gets the first word, exactly as
+       before: bounds and wall segments correct the
+       wished displacement. */
     if(v->map)
     {
       float outx, outz;
-      MAP_COLLIDE(v->map, fromx, fromz, tox, toz, 0.3f, &outx, &outz);
-      session->px = outx;
-      session->pz = outz;
+      MAP_COLLIDE(v->map, fromx, fromz, fromx + wishx, fromz + wishz, 0.3f, &outx, &outz);
+      wishx = outx - fromx;
+      wishz = outz - fromz;
     }
     else
     {
       /* Bounds-only fallback (design 7.6). */
+      float tox = fromx + wishx;
+      float toz = fromz + wishz;
       if(tox < v->rules.boundsminx + 0.3f) tox = v->rules.boundsminx + 0.3f;
       if(tox > v->rules.boundsmaxx - 0.3f) tox = v->rules.boundsmaxx - 0.3f;
       if(toz < v->rules.boundsminz + 0.3f) toz = v->rules.boundsminz + 0.3f;
       if(toz > v->rules.boundsmaxz - 0.3f) toz = v->rules.boundsmaxz - 0.3f;
-      session->px = tox;
-      session->pz = toz;
+      wishx = tox - fromx;
+      wishz = toz - fromz;
+    }
+
+    /* Then the body: the physics module resolves what
+       is left of the wish against the blocks and runs
+       the whole y axis - gravity, the jump intent,
+       landing on floors and block tops, stepping up.
+       The jump flag is consumed here, once: a latched
+       press jumps on this tick or not at all. */
+    {
+      PHYSICS body;
+      body.px = session->px;
+      body.py = session->py;
+      body.pz = session->pz;
+      body.vy = session->vy;
+      body.onground = session->onground;
+      BOOL jump = session->inputjump;
+      session->inputjump = FALSE;
+      PHYSICS_STEP(&body, v->tickboxes, boxcount, floory, wishx, wishz, jump, dt);
+      session->px = body.px;
+      session->py = body.py;
+      session->pz = body.pz;
+      session->vy = body.vy;
+      session->onground = body.onground;
     }
 
     /* Animation state: requested state, with walk derived
@@ -283,6 +354,15 @@ void REALITY_TICK(REALITY *v, float dt)
 float REALITY_DISTANCE(REALITY *v, WSSESSION *a, WSSESSION *b)
 {
   (void)v;
+  /* A true 3D distance, as written from the start -
+     while py was frozen at the spawn height the dy term
+     was always zero in practice and this behaved as a
+     2D distance. Since the y physics (2026-12-26) py
+     really moves, so hearing and nearby sets now hear
+     the height too: a participant on a roof is genuinely
+     further from the street below than his x/z twin on
+     the ground. Deliberate: no separate 2D hearing
+     distance was introduced. */
   float dx = b->px - a->px;
   float dy = b->py - a->py;
   float dz = b->pz - a->pz;

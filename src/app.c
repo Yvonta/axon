@@ -1222,6 +1222,15 @@ void APP_DATA(APP *v, WEBSOCKETSERVER *ws, WSSESSION *session, BUSPACKAGE *bp)
         session->inputz = inputz;
         session->inputheading = input->heading;
         session->inputstate = input->state;
+        /* The jump flag latches until the tick consumes
+           it: a following intent without the flag must
+           not clear a press the tick has not seen yet.
+           Senders that predate the flag zero reserved
+           and simply never jump. */
+        if(input->reserved[0] & BUSPACKAGEINPUTFLAG_JUMP)
+        {
+          session->inputjump = TRUE;
+        }
       }
       break;
     }
